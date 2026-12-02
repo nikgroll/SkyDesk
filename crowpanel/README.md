@@ -7,7 +7,7 @@ Native C++ firmware for Elecrow CrowPanel 5.0 DIS07050H (ESP32-S3, 800×480 RGB,
 - First boot displays a demo briefly, then opens a password-protected WiFiManager setup access point. Password is shown on display. Connect phone to SkyDesk-Setup and open 192.168.4.1. Enter Wi-Fi credentials and coordinates in latitude,longitude format. Do not enter credentials on a public website.
 - The repository's `docs/location.html` is an HTTPS-hostable phone helper: it uses the browser location permission and provides coordinates for pasting into local setup. It does not transmit location by itself. Automatic phone-to-device transfer is not implemented yet; direct geolocation in the ESP32 HTTP captive portal is not supported by Safari.
 - Preferences stores the coordinates; WiFiManager/ESP32 retains Wi-Fi settings. No phone needed after initial setup. For relocation or Wi-Fi changes use USB serial 115200 and send setup followed by newline. Touch and on-device settings are not implemented yet; V3 requires expander touch reset per vendor.
-- Live refresh 180 s; default radius 10 km (horizontal distance); exclude ground and stale positions. Route lookup cached for current callsign (15 min success, 5 min otherwise). Missing routes are shown as missing, not guessed. Flight route is database lookup, not a confirmed live flight plan. TLS uses selected public roots generated at build from certifi and NTP, no insecure bypass. If API certificate chains change, review scripts/trust.py.
+- Live refresh 180 s; default radius 50 km (horizontal distance); exclude ground and stale positions. Route lookup cached for current callsign (15 min success, 5 min otherwise). Missing routes are shown as missing, not guessed. Flight route is database lookup, not a confirmed live flight plan. TLS uses selected public roots generated at build from certifi and NTP, no insecure bypass. If API certificate chains change, review scripts/trust.py.
 - Demo is explicitly marked. No aircraft pictures or airline logos yet. No browser WASM simulator of the actual LVGL C++ is built yet.
 
 ## Sources
@@ -24,3 +24,6 @@ Use the existing Vercel deployment. No password or environment variables require
 
 ## Display V0.4
 Shared visual layout: dark navy panels, accent strip, large airport codes, dedicated flight metrics, expanded names for common ICAO aircraft types (unknown codes remain unchanged). The web preview reproduces the 800×480 layout using scalable CSS; the native LVGL UI uses pixel coordinates. No changes to the working API endpoint or polling. Actual native rendering and font coverage require a firmware build and hardware test. No airline-logo or aircraft-photo sources have been integrated yet.
+
+## V0.5 — wider search
+Search the nearest eligible airborne aircraft within 50 km, using one ADSB.lol request per polling cycle (27 nautical miles, then filter to exactly 50 km horizontal distance). No increase in polling frequency. Browser and firmware use the same search radius; no-flight state still appears if no eligible aircraft is found. Native build and hardware verification are pending.

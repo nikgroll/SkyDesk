@@ -19,10 +19,10 @@ export default async function handler(req,res){
  if(calls>=480||ipLimits.has(ip)||ipLimits.size>=1000){res.setHeader('Retry-After','180');return reply(res,429,{error:'Abfragelimit erreicht. Automatischer Neuversuch in drei Minuten.'});}
  ipLimits.set(ip,now);calls++;
  try{
-  const up=await get('https://api.adsb.lol/v2/lat/'+lat.toFixed(5)+'/lon/'+lon.toFixed(5)+'/dist/6');
+  const up=await get('https://api.adsb.lol/v2/lat/'+lat.toFixed(5)+'/lon/'+lon.toFixed(5)+'/dist/27');
   if(!up.ok){const retry=up.headers.get('retry-after');if(retry)res.setHeader('Retry-After',retry);return reply(res,up.status===429?429:502,{error:up.status===429?'ADSB.lol-Kontingent erreicht.':'ADSB.lol HTTP '+up.status});}
   const data=await up.json();if(!Array.isArray(data.ac))return reply(res,502,{error:'Unbekanntes ADSB.lol-Datenformat.'});
-  const a=data.ac.filter(a=>num(a.lat)&&num(a.lon)&&a.alt_baro!=='ground'&&num(a.seen_pos)&&a.seen_pos>=0&&a.seen_pos<=60&&(!num(a.seen)||a.seen>=0&&a.seen<=60)).map(a=>({...a,distance:distance(lat,lon,a)})).filter(a=>a.distance<=10).sort((a,b)=>a.distance-b.distance)[0];
+  const a=data.ac.filter(a=>num(a.lat)&&num(a.lon)&&a.alt_baro!=='ground'&&num(a.seen_pos)&&a.seen_pos>=0&&a.seen_pos<=60&&(!num(a.seen)||a.seen>=0&&a.seen<=60)).map(a=>({...a,distance:distance(lat,lon,a)})).filter(a=>a.distance<=50).sort((a,b)=>a.distance-b.distance)[0];
   if(!a)return reply(res,200,{ac:[],route:null});
   const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;
   if(/^[A-Z0-9]{1,12}$/.test(cs)){
