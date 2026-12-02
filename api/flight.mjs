@@ -77,6 +77,22 @@ async function aircraftPhoto(a){
  const entry={photo:null,status,at:Date.now()};photoCache.set(cacheKey,entry);if(photoCache.size>100)photoCache.delete(photoCache.keys().next().value);return entry;
 }
 async function get(url){return fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(7000),redirect:'error'});}
+function validTarget(type,value){return typeof value==='string'&&(type==='hex'?/^[A-F0-9]{6}$/.test(value):type==='callsign'?/^[A-Z0-9]{1,12}$/.test(value):type==='registration'?/^[A-Z0-9][A-Z0-9-]{1,14}$/.test(value):false);}
+const normalized=v=>String(v||'').trim().toUpperCase().replace(/\s/g,'');
+async function targetedPositions(source,target){
+ const endpoint=target.type==='registration'?(source==='adsb.fi'?'registration':'reg'):target.type;
+ const base=source==='adsb.fi'?'https://opendata.adsb.fi/api/v2':'https://api.adsb.lol/v2';
+ try{
+  const up=await fetch(base+'/'+endpoint+'/'+encodeURIComponent(target.value),{headers:{Accept:'application/json'},signal:AbortSignal.timeout(4500),redirect:'error'});
+  if(!up.ok)return {source,error:'HTTP '+up.status,status:up.status};
+  const data=await up.json();if(!Array.isArray(data.ac))return {source,error:'Unbekanntes Datenformat'};
+  const matched=data.ac.filter(a=>normalized(a[target.type==='registration'?'r':target.type==='hex'?'hex':'flight'])===target.value&&(!target.lockHex||normalized(a.hex)===target.lockHex));
+  const located=matched.filter(a=>num(a.lat)&&num(a.lon)&&Math.abs(a.lat)<=90&&Math.abs(a.lon)<=180);
+  const recent=located.filter(a=>num(a.seen_pos)&&a.seen_pos>=0&&a.seen_pos<=60&&(!num(a.seen)||a.seen>=0&&a.seen<=60));
+  const ambiguous=new Set(recent.map(a=>normalized(a.hex))).size>1;
+  return {source,a:ambiguous?null:recent.sort((a,b)=>a.seen_pos-b.seen_pos)[0]||null,diagnostics:{source,received:data.ac.length,located:located.length,recentAirborne:recent.filter(a=>a.alt_baro!=='ground').length,tracking:true,ambiguous,matched:matched.length}};
+ }catch{return {source,error:'Netzwerkfehler oder Timeout'};}
+}
 async function positions(source,lat,lon){
  const suffix='/lat/'+lat.toFixed(5)+'/lon/'+lon.toFixed(5)+'/dist/54';
  const url=(source==='adsb.fi'?'https://opendata.adsb.fi/api/v3':'https://api.adsb.lol/v2')+suffix;
@@ -94,26 +110,30 @@ export default async function handler(req,res){
  if(origin){let host;try{host=new URL(origin).host;}catch{return reply(res,403,{error:'Ungültiger Ursprung.'});}if(host!==req.headers.host)return reply(res,403,{error:'Nur SkyDesk-Vorschau erlaubt.'});}
  let body=req.body;if(typeof body==='string'){try{body=JSON.parse(body);}catch{return reply(res,400,{error:'Ungültige Anfrage.'});}}
  const {lat,lon}=body||{};
- if(body?.kind!=='nearby'||!num(lat)||!num(lon)||Math.abs(lat)>90||Math.abs(lon)>180)return reply(res,400,{error:'Ungültige Koordinaten.'});
+ const tracking=body?.kind==='track';
+ const target=tracking?{type:body.type,value:normalized(body.value),lockHex:normalized(body.lockHex)}:null;
+ if(tracking?(!validTarget(target.type,target.value)||(target.lockHex&&!validTarget('hex',target.lockHex))):(body?.kind!=='nearby'||!num(lat)||!num(lon)||Math.abs(lat)>90||Math.abs(lon)>180))return reply(res,400,{error:'Ungültige Suchanfrage.'});
+ const queryKey=tracking?'track:'+target.type+':'+target.value+':'+target.lockHex:'nearby';
  const now=Date.now();if(now-windowStart>=86400000){windowStart=now;calls=0;}
  const ip=String(req.headers['x-vercel-forwarded-for']||req.headers['x-forwarded-for']||'unknown').split(',')[0].trim();
  for(const [key,t] of ipLimits)if(now-t>=15000)ipLimits.delete(key);
  for(const [key,v] of recent)if(now-v.at>=25000)recent.delete(key);
  const previous=recent.get(ip);
- if(previous&&distance(lat,lon,{lat:previous.lat,lon:previous.lon})<=2&&now-previous.at<25000){
+ if(previous&&previous.queryKey===queryKey&&(tracking||distance(lat,lon,{lat:previous.lat,lon:previous.lon})<=2)&&now-previous.at<25000){
    return reply(res,200,{...previous.data,cached:true,observedAt:previous.at});
  }
- function remember(data){const at=Date.now();recent.set(ip,{lat,lon,at,data});if(recent.size>1000)recent.delete(recent.keys().next().value);return reply(res,200,{...data,cached:false,observedAt:at});}
+ function remember(data){const at=Date.now();recent.set(ip,{lat,lon,queryKey,at,data});if(recent.size>1000)recent.delete(recent.keys().next().value);return reply(res,200,{...data,cached:false,observedAt:at});}
  for(const [key,t] of fallbackLimits)if(now-t>=180000)fallbackLimits.delete(key);
  if(ipLimits.has(ip)||ipLimits.size>=1000||now-lastPrimary<1100){res.setHeader('Retry-After','30');return reply(res,429,{error:'Kurze Abfragepause.'});}
  ipLimits.set(ip,now);lastPrimary=now;
  try{
-  const primary=await positions('adsb.fi',lat,lon);let chosen=primary;let fallbackState='not needed';
-  if(primary.error||!primary.a){
+  const lookup=source=>tracking?targetedPositions(source,target):positions(source,lat,lon);
+  const primary=await lookup('adsb.fi');let chosen=primary;let fallbackState='not needed';
+  if(primary.error||(!primary.a&&!primary.diagnostics?.ambiguous)){
    if(calls<480&&!fallbackLimits.has(ip)&&fallbackLimits.size<1000&&Date.now()-lastFallback>=180000){
     fallbackLimits.set(ip,Date.now());lastFallback=Date.now();calls++;
-    const backup=await positions('ADSB.lol',lat,lon);fallbackState=backup.error?backup.error:'checked';
-    if(!backup.error&&(backup.a||primary.error))chosen=backup;
+    const backup=await lookup('ADSB.lol');fallbackState=backup.error?backup.error:'checked';
+    if(!backup.error&&(backup.a||backup.diagnostics?.ambiguous||primary.error))chosen=backup;
    }else{fallbackState='cooldown or quota';}
   }
   if(chosen.error){res.setHeader('Retry-After','30');return reply(res,chosen.status===429?429:502,{error:'Positionsdaten nicht verfügbar: '+primary.source+' '+primary.error+'; ADSB.lol '+fallbackState});}

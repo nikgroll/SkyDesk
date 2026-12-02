@@ -35,24 +35,29 @@ class FlightApi {
   std::string cachedCall; Airport origin,destination;Location originPos,destinationPos;std::string airline,numberCode,airlineIcao,airlineIata;bool found=false;unsigned long cacheAt=0,lastBackup=0;bool backupTried=false;unsigned long routeSetAt=0;bool routeSetTried=false,routeSetFound=false;std::string routeSetKey;Airport rsOrigin,rsDestination;Location rsO,rsD;
 public:
   // 1 = flight; 0 = no eligible flight; negative = fetch/parse error.
-  int fetch(Location center,double radiusKm,Flight& flight){
+  int fetch(Location center,double radiusKm,Flight& flight,const std::string& targetType="",const std::string& targetValue="",const std::string& lockedHex=""){
+    const bool tracking=!targetType.empty();
     flight=Flight{};JsonDocument doc,filter;
     for(auto k:{"hex","flight","lat","lon","alt_baro","gs","track","true_heading","mag_heading","seen_pos","seen","t","r"})filter["ac"][0][k]=true;
-    String suffix="/lat/"+String(center.lat,5)+"/lon/"+String(center.lon,5)+"/dist/"+String((int)ceil(radiusKm/1.852));
+    String suffix=tracking?String("/")+targetType.c_str()+"/"+targetValue.c_str():"/lat/"+String(center.lat,5)+"/lon/"+String(center.lon,5)+"/dist/"+String((int)ceil(radiusKm/1.852));
+    if(tracking){if(targetType!="hex"&&targetType!="registration"&&targetType!="callsign")return -14;for(unsigned char c:targetValue)if(!std::isalnum(c)&&c!='-')return -14;if(targetValue.empty()||targetValue.size()>15)return -14;}
     auto lookup=[&](const char *base,const char *source)->int {
       doc.clear();flight=Flight{};flight.source=source;
-      int code=jsonGet(String(base)+suffix,doc,&filter);if(code!=200)return code>0?-code:code;
+      String request=String(base)+suffix;if(tracking&&String(source)=="adsb.fi")request=String("https://opendata.adsb.fi/api/v2")+suffix;if(tracking&&targetType=="registration"&&String(source)=="ADSB.lol")request=String(base)+"/reg/"+targetValue.c_str();int code=jsonGet(request,doc,&filter);if(code!=200)return code>0?-code:code;
       if(!doc["ac"].is<JsonArray>())return -13;
-    double best=1e9;
+    double best=1e9;std::string matchedHex;
     for(JsonObjectConst row:doc["ac"].as<JsonArrayConst>()){
       Aircraft a;a.pos.lat=number(row["lat"]);a.pos.lon=number(row["lon"]);a.hex=str(row["hex"]);a.callsign=cleanCallsign(str(row["flight"]));a.type=str(row["t"]);a.registration=str(row["r"]);a.altitude=number(row["alt_baro"]);a.ground=str(row["alt_baro"])=="ground";a.speed=number(row["gs"]);a.track=number(row["track"]);a.trueHeading=number(row["true_heading"]);a.magHeading=number(row["mag_heading"]);a.seenPos=number(row["seen_pos"]);a.seen=number(row["seen"]);
-      if(!eligible(a,center,radiusKm))continue;double d=distanceKm(center,a.pos);if(d<best){best=d;flight.aircraft=a;flight.distance=d;}
+      if(tracking){auto upper=[](std::string v){for(char &c:v)c=static_cast<char>(std::toupper((unsigned char)c));return v;};std::string key=targetType=="hex"?upper(a.hex):targetType=="registration"?upper(a.registration):a.callsign;
+        if(key!=targetValue||(!lockedHex.empty()&&upper(a.hex)!=lockedHex)||!a.pos.valid()||!std::isfinite(a.seenPos)||a.seenPos<0||a.seenPos>60||(std::isfinite(a.seen)&&(a.seen<0||a.seen>60)))continue;
+        if(!matchedHex.empty()&&matchedHex!=upper(a.hex))return -15;matchedHex=upper(a.hex);if(a.seenPos<best){best=a.seenPos;flight.aircraft=a;flight.distance=distanceKm(center,a.pos);}
+      }else{if(!eligible(a,center,radiusKm))continue;double d=distanceKm(center,a.pos);if(d<best){best=d;flight.aircraft=a;flight.distance=d;}}
     }
 
       return best==1e9?0:1;
     };
     int result=lookup("https://opendata.adsb.fi/api/v3","adsb.fi");
-    if(result<=0&&(!backupTried||millis()-lastBackup>=180000UL)){
+    if(result<=0&&result!=-15&&(!backupTried||millis()-lastBackup>=180000UL)){
       Flight primary=flight;int primaryResult=result;
       backupTried=true;lastBackup=millis();
       int backup=lookup("https://api.adsb.lol/v2","ADSB.lol");
