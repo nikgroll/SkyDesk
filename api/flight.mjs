@@ -113,19 +113,28 @@ export default async function handler(req,res){
  const tracking=body?.kind==='track';
  const target=tracking?{type:body.type,value:normalized(body.value),lockHex:normalized(body.lockHex)}:null;
  if(tracking?(!validTarget(target.type,target.value)||(target.lockHex&&!validTarget('hex',target.lockHex))):(body?.kind!=='nearby'||!num(lat)||!num(lon)||Math.abs(lat)>90||Math.abs(lon)>180))return reply(res,400,{error:'Ungültige Suchanfrage.'});
- const queryKey=tracking?'track:'+target.type+':'+target.value+':'+target.lockHex:'nearby';
+ const queryKey=tracking?'track:'+target.type+':'+target.value:'nearby';
  const now=Date.now();if(now-windowStart>=86400000){windowStart=now;calls=0;}
  const ip=String(req.headers['x-vercel-forwarded-for']||req.headers['x-forwarded-for']||'unknown').split(',')[0].trim();
- for(const [key,t] of ipLimits)if(now-t>=15000)ipLimits.delete(key);
+ for(const [key,bucket] of ipLimits)if(now-bucket.at>=60000)ipLimits.delete(key);
  for(const [key,v] of recent)if(now-v.at>=25000)recent.delete(key);
- const previous=recent.get(ip);
- if(previous&&previous.queryKey===queryKey&&(tracking||distance(lat,lon,{lat:previous.lat,lon:previous.lon})<=2)&&now-previous.at<25000){
+ const cacheKey=ip+'|'+queryKey;const previous=recent.get(cacheKey);
+ const compatible=previous&&(!tracking||!target.lockHex||(previous.data.ac.length===1&&normalized(previous.data.ac[0].hex)===target.lockHex));
+ if(compatible&&(tracking||distance(lat,lon,{lat:previous.lat,lon:previous.lon})<=2)&&now-previous.at<25000){
    return reply(res,200,{...previous.data,cached:true,observedAt:previous.at});
  }
- function remember(data){const at=Date.now();recent.set(ip,{lat,lon,queryKey,at,data});if(recent.size>1000)recent.delete(recent.keys().next().value);return reply(res,200,{...data,cached:false,observedAt:at});}
+ function remember(data){const at=Date.now();recent.set(cacheKey,{lat,lon,queryKey,at,data});if(recent.size>1000)recent.delete(recent.keys().next().value);return reply(res,200,{...data,cached:false,observedAt:at});}
  for(const [key,t] of fallbackLimits)if(now-t>=180000)fallbackLimits.delete(key);
- if(ipLimits.has(ip)||ipLimits.size>=1000||now-lastPrimary<1100){res.setHeader('Retry-After','30');return reply(res,429,{error:'Kurze Abfragepause.'});}
- ipLimits.set(ip,now);lastPrimary=now;
+ // Allow short bursts when changing modes, while retaining a per-IP average limit and provider pacing.
+ const bucket=ipLimits.get(ip)||{tokens:2,at:now};
+ const tokens=Math.min(2,bucket.tokens+Math.max(0,now-bucket.at)/15000);
+ const globalWait=Math.max(0,1100-(now-lastPrimary));
+ const userWait=tokens<1?(1-tokens)*15000:0;
+ if(globalWait||userWait||(!ipLimits.has(ip)&&ipLimits.size>=1000)){
+  const wait=Math.max(globalWait,userWait,(!ipLimits.has(ip)&&ipLimits.size>=1000)?15000:0);
+  res.setHeader('Retry-After',String(Math.max(1,Math.ceil(wait/1000))));return reply(res,429,{error:'Kurze Abfragepause.'});
+ }
+ ipLimits.set(ip,{tokens:tokens-1,at:now});lastPrimary=now;
  try{
   const lookup=source=>tracking?targetedPositions(source,target):positions(source,lat,lon);
   const primary=await lookup('adsb.fi');let chosen=primary;let fallbackState='not needed';
