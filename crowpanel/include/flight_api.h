@@ -1,0 +1,47 @@
+#pragma once
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
+#include "flight_core.h"
+#include "trust.h"
+namespace sky {
+inline double number(JsonVariantConst v){return v.is<double>()?v.as<double>():NAN;}
+inline std::string str(JsonVariantConst v){return v.is<const char*>()?v.as<const char*>():"";}
+inline int jsonGet(const String& url,JsonDocument &out, const JsonDocument* filter=nullptr){
+  if(time(nullptr)<1700000000) return -10;
+  WiFiClientSecure client; client.setCACert(ROOTS); HTTPClient http;
+  http.setConnectTimeout(8000);http.setTimeout(8000);http.useHTTP10(true);
+  if(!http.begin(client,url))return -11;
+  int status=http.GET();
+  if(status==200){DeserializationError err=filter?deserializeJson(out,http.getStream(),DeserializationOption::Filter(*filter)):deserializeJson(out,http.getStream());if(err)status=-12;}
+  http.end();return status;
+}
+inline Airport airport(JsonVariantConst a){Airport p; p.code=str(a["iata_code"]);if(p.code.empty())p.code=str(a["icao_code"]);p.city=str(a["municipality"]);p.name=str(a["name"]);return p;}
+class FlightApi {
+  std::string cachedCall; Airport origin,destination;std::string airline,numberCode;bool found=false;unsigned long cacheAt=0;
+public:
+  // 1 = flight; 0 = no eligible flight; negative = fetch/parse error.
+  int fetch(Location center,double radiusKm,Flight& flight){
+    flight=Flight{};JsonDocument doc,filter;
+    for(auto k:{"hex","flight","lat","lon","alt_baro","gs","track","seen_pos","seen","t","r"})filter["ac"][0][k]=true;
+    String url="https://api.adsb.lol/v2/lat/"+String(center.lat,5)+"/lon/"+String(center.lon,5)+"/dist/"+String((int)ceil(radiusKm/1.852));
+    int code=jsonGet(url,doc,&filter);if(code!=200)return code>0?-code:code;
+    if(!doc["ac"].is<JsonArray>())return -13;
+    double best=1e9;
+    for(JsonObjectConst row:doc["ac"].as<JsonArrayConst>()){
+      Aircraft a;a.pos.lat=number(row["lat"]);a.pos.lon=number(row["lon"]);a.hex=str(row["hex"]);a.callsign=cleanCallsign(str(row["flight"]));a.type=str(row["t"]);a.registration=str(row["r"]);a.altitude=number(row["alt_baro"]);a.ground=str(row["alt_baro"])=="ground";a.speed=number(row["gs"]);a.track=number(row["track"]);a.seenPos=number(row["seen_pos"]);a.seen=number(row["seen"]);
+      if(!eligible(a,center,radiusKm))continue;double d=distanceKm(center,a.pos);if(d<best){best=d;flight.aircraft=a;flight.distance=d;}
+    }
+    if(best==1e9)return 0;
+    auto cs=flight.aircraft.callsign;if(cs.empty())return 1;
+    if(cs!=cachedCall||millis()-cacheAt>(found?900000UL:300000UL)){
+      cachedCall=cs;cacheAt=millis();found=false;origin=Airport{};destination=Airport{};airline.clear();numberCode.clear();
+      JsonDocument route;int rc=jsonGet(String("https://api.adsbdb.com/v0/callsign/")+cs.c_str(),route);
+      if(rc==200){JsonVariantConst r=route["response"]["flightroute"];if(!r.isNull()){origin=airport(r["origin"]);destination=airport(r["destination"]);airline=str(r["airline"]["name"]);numberCode=str(r["callsign_iata"]);found=!origin.code.empty()&&!destination.code.empty();}}
+    }
+    flight.origin=origin;flight.destination=destination;flight.airline=airline;flight.flightNumber=numberCode;flight.routeFound=found;return 1;
+  }
+};
+}
