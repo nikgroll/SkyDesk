@@ -21,8 +21,18 @@ async function routeSet(a,cs){
  routeSetCache.set(key,{at:now,route});if(routeSetCache.size>100)routeSetCache.delete(routeSetCache.keys().next().value);return route;
 }
 // Verified ICAO identity overrides; never infer operator from a conflicting route record.
-const aliases={CSW:{name:'Chair Airlines',operator:'Chair Airlines AG',iata:'CS',icao:'CSW'}};
-function resolveIdentity(a,r){
+const aliases={CSW:{name:'Chair Airlines',operator:'Chair Airlines AG',iata:'CS',icao:'CSW'},ASL:{name:'Air Serbia',operator:null,iata:'JU',icao:'ASL'},BTI:{name:'airBaltic',operator:null,iata:'BT',icao:'BTI'}};
+const airframeCache=new Map();
+async function aircraftIdentity(a){
+ const hex=String(a.hex||'').trim().toUpperCase(),reg=String(a.r||'').trim().toUpperCase();
+ const key=/^[A-F0-9]{6}$/.test(hex)?hex:/^[A-Z0-9][A-Z0-9-]{1,14}$/.test(reg)?reg:null;
+ if(!key)return null;
+ const hit=airframeCache.get(key),now=Date.now();if(hit&&now-hit.at<(hit.aircraft?3600000:120000))return hit.aircraft;
+ let aircraft=null;
+ try{const res=await fetch('https://api.adsbdb.com/v0/aircraft/'+encodeURIComponent(key),{headers:{Accept:'application/json'},signal:AbortSignal.timeout(3500),redirect:'error'});if(res.ok){const v=(await res.json()).response?.aircraft;if(v&&(!reg||String(v.registration||'').toUpperCase()===reg)&&(!/^[A-F0-9]{6}$/.test(hex)||String(v.mode_s||'').toUpperCase()===hex))aircraft=v;}}catch{}
+ airframeCache.set(key,{at:now,aircraft});if(airframeCache.size>150)airframeCache.delete(airframeCache.keys().next().value);return aircraft;
+}
+function resolveIdentity(a,r,airframe){
  const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,''),prefix=/^[A-Z]{3}/.test(cs)?cs.slice(0,3):'';
  const known=Object.prototype.hasOwnProperty.call(aliases,prefix)?aliases[prefix]:null;
  const airline=r?.airline;
@@ -32,6 +42,20 @@ function resolveIdentity(a,r){
  identity.flightNumber=null; // ADSB callsign is not necessarily the scheduled flight number.
  identity.callsign=cs;
  identity.source=known?'verified ICAO override':match?'ADSBDB / callsign match':'callsign only';
+ const ownerCode=String(airframe?.registered_owner_operator_flag_code||'').toUpperCase();
+ const ownerName=String(airframe?.registered_owner||'').trim();
+ const exactBaltic=String(a.r||'').toUpperCase()==='YL-ABR'&&(!a.hex||String(a.hex).toUpperCase()==='502D7C')&&a.t==='BCS3';
+ // Use aircraft metadata rather than callsign alone for known wet-lease partners.
+ const baltic=ownerCode==='BTI'||/^(air\s*baltic)(\s+corporation.*)?$/i.test(ownerName)||(!airframe&&exactBaltic);
+ if(prefix==='ASL'&&baltic){
+  return {...aliases.BTI,operator:null,secondary:'For Air Serbia',callsign:cs,flightNumber:null,source:airframe?'aircraft registry + documented wet lease':'verified airframe + documented wet lease'};
+ }
+ if(ownerCode&&ownerCode!==prefix&&Object.prototype.hasOwnProperty.call(aliases,ownerCode)){
+  const owner=aliases[ownerCode];return {...identity,name:owner.name,iata:owner.iata,icao:owner.icao,operator:null,secondary:'Aircraft registry / '+cs,source:'aircraft registry'};
+ }
+ if(ownerCode&&ownerCode!==prefix&&/^[A-Z]{3}$/.test(ownerCode)&&ownerName){
+  return {...identity,name:ownerName,iata:null,icao:ownerCode,operator:null,secondary:'Aircraft registry / '+cs,source:'aircraft registry'};
+ }
  return identity;
 }
 function safePhotoUrl(raw,kind){try{const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.port)return false;return kind==='image'?(u.hostname==='plnspttrs.net'||u.hostname.endsWith('.plnspttrs.net')):((u.hostname==='www.planespotters.net'||u.hostname==='planespotters.net')&&u.pathname.startsWith('/photo/'));}catch{return false;}}
@@ -96,7 +120,7 @@ export default async function handler(req,res){
   const a=chosen.a;
   const diagnostics={...chosen.diagnostics,primary:primary.error||'OK',fallback:fallbackState};
   if(!a)return remember({ac:[],route:null,diagnostics});
-  const photoPromise=aircraftPhoto(a);
+  const photoPromise=aircraftPhoto(a);const airframePromise=aircraftIdentity(a);
   const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;const validCs=/^[A-Z0-9]{1,12}$/.test(cs);const routeSetPromise=validCs?routeSet(a,cs):Promise.resolve(null);
   if(validCs){
    const cached=routeCache.get(cs);
@@ -105,7 +129,7 @@ export default async function handler(req,res){
   }
   const fields=['hex','flight','lat','lon','alt_baro','gs','track','true_heading','mag_heading','seen_pos','seen','t','r'];
   const media=await photoPromise;
-  const identity=resolveIdentity(a,route);const alternative=await routeSetPromise;const selectedRoute=checkedRoute(a,alternative,'ADSB.im')||checkedRoute(a,route,'ADSBDB');
+  const identity=resolveIdentity(a,route,await airframePromise);const alternative=await routeSetPromise;const selectedRoute=checkedRoute(a,alternative,'ADSB.im')||checkedRoute(a,route,'ADSBDB');
   return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:selectedRoute,identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source,route:selectedRoute?.source||'rejected or unavailable'}});
  }catch{return reply(res,502,{error:'Datenanbieter derzeit nicht erreichbar.'});}
 }
