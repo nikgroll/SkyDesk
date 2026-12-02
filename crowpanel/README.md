@@ -21,3 +21,6 @@ Native C++ firmware for Elecrow CrowPanel 5.0 DIS07050H (ESP32-S3, 800×480 RGB,
 
 ## Browser preview V0.3
 Use the existing Vercel deployment. No password or environment variables required. The endpoint only fetches the nearest recent airborne aircraft and its associated route from two fixed public providers; no API keys are forwarded. The 180-second browser polling, per-instance 120-second IP cooldown, 480-call rolling daily window and bounded route cache reduce abuse but are not distributed access control or guaranteed global quota enforcement. The preview URL is public. Device coordinates are sent to Vercel and ADSB.lol when the user explicitly starts location-based tracking. Native firmware remains independent of Vercel. GitHub Pages cannot serve this API. Deployment and live connection still need verification.
+
+## Display V0.4
+Shared visual layout: dark navy panels, accent strip, large airport codes, dedicated flight metrics, expanded names for common ICAO aircraft types (unknown codes remain unchanged). The web preview reproduces the 800×480 layout using scalable CSS; the native LVGL UI uses pixel coordinates. No changes to the working API endpoint or polling. Actual native rendering and font coverage require a firmware build and hardware test. No airline-logo or aircraft-photo sources have been integrated yet.
