@@ -31,11 +31,15 @@ export default async function handler(req,res){
  if(calls>=480||ipLimits.has(ip)||ipLimits.size>=1000){res.setHeader('Retry-After','180');return reply(res,429,{error:'Abfragelimit erreicht. Automatischer Neuversuch in drei Minuten.'});}
  ipLimits.set(ip,now);calls++;
  try{
-  const up=await get('https://api.adsb.lol/v2/lat/'+lat.toFixed(5)+'/lon/'+lon.toFixed(5)+'/dist/28');
+  const up=await get('https://api.adsb.lol/v2/lat/'+lat.toFixed(5)+'/lon/'+lon.toFixed(5)+'/dist/54');
   if(!up.ok){const retry=up.headers.get('retry-after');if(retry)res.setHeader('Retry-After',retry);return reply(res,up.status===429?429:502,{error:up.status===429?'ADSB.lol-Kontingent erreicht.':'ADSB.lol HTTP '+up.status});}
   const data=await up.json();if(!Array.isArray(data.ac))return reply(res,502,{error:'Unbekanntes ADSB.lol-Datenformat.'});
-  const a=data.ac.filter(a=>num(a.lat)&&num(a.lon)&&a.alt_baro!=='ground'&&num(a.seen_pos)&&a.seen_pos>=0&&a.seen_pos<=60&&(!num(a.seen)||a.seen>=0&&a.seen<=60)).map(a=>({...a,distance:distance(lat,lon,a)})).filter(a=>a.distance<=50).sort((a,b)=>a.distance-b.distance)[0];
-  if(!a)return remember({ac:[],route:null});
+  const located=data.ac.filter(a=>num(a.lat)&&num(a.lon)&&Math.abs(a.lat)<=90&&Math.abs(a.lon)<=180);
+  const recentAirborne=located.filter(a=>a.alt_baro!=='ground'&&num(a.seen_pos)&&a.seen_pos>=0&&a.seen_pos<=60&&(!num(a.seen)||a.seen>=0&&a.seen<=60)).map(a=>({...a,distance:distance(lat,lon,a)}));
+  const candidates=recentAirborne.filter(a=>a.distance<=100).sort((a,b)=>a.distance-b.distance);
+  const diagnostics={source:'ADSB.lol',received:data.ac.length,located:located.length,recentAirborne:recentAirborne.length,withinRadius:candidates.length,within50:candidates.filter(a=>a.distance<=50).length,radiusKm:100};
+  const a=candidates[0];
+  if(!a)return remember({ac:[],route:null,diagnostics});
   const photoPromise=aircraftPhoto(a);
   const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;
   if(/^[A-Z0-9]{1,12}$/.test(cs)){
@@ -44,6 +48,6 @@ export default async function handler(req,res){
    else{try{const rr=await get('https://api.adsbdb.com/v0/callsign/'+encodeURIComponent(cs));if(rr.ok){route=(await rr.json()).response?.flightroute||null;}if(rr.ok||rr.status===404){routeCache.set(cs,{route,at:now});if(routeCache.size>100)routeCache.delete(routeCache.keys().next().value);}}catch{/* Position remains usable without route. */}}
   }
   const fields=['hex','flight','lat','lon','alt_baro','gs','track','seen_pos','seen','t','r'];
-  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:checkedRoute(a,route),photo:await photoPromise});
+  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:checkedRoute(a,route),photo:await photoPromise,diagnostics});
  }catch{return reply(res,502,{error:'Datenanbieter derzeit nicht erreichbar.'});}
 }
