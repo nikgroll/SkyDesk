@@ -35,7 +35,7 @@ function resolveIdentity(a,r){
  return identity;
 }
 function safePhotoUrl(raw,kind){try{const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.port)return false;return kind==='image'?(u.hostname==='plnspttrs.net'||u.hostname.endsWith('.plnspttrs.net')):((u.hostname==='www.planespotters.net'||u.hostname==='planespotters.net')&&u.pathname.startsWith('/photo/'));}catch{return false;}}
-function selectPhoto(data){if(!Array.isArray(data?.photos))return null;for(const p of data.photos){const src=p?.thumbnail?.src||p?.thumbnail_large?.src;if(safePhotoUrl(src,'image')&&safePhotoUrl(p?.link,'page')&&typeof p.photographer==='string'&&p.photographer.trim())return {src,link:p.link,photographer:p.photographer.trim().slice(0,160)};}return null;}
+function selectPhoto(data){if(!Array.isArray(data?.photos))return null;for(const p of data.photos){const src=p?.thumbnail_large?.src||p?.thumbnail?.src;if(safePhotoUrl(src,'image')&&safePhotoUrl(p?.link,'page')&&typeof p.photographer==='string'&&p.photographer.trim())return {src,link:p.link,photographer:p.photographer.trim().slice(0,160)};}return null;}
 const photoCache=new Map();
 async function aircraftPhoto(a){
  const reg=String(a.r||'').trim().toUpperCase(),hex=String(a.hex||'').trim().toUpperCase();
@@ -103,7 +103,7 @@ export default async function handler(req,res){
    if(cached&&now-cached.at<(cached.route?900000:300000))route=cached.route;
    else{try{const rr=await get('https://api.adsbdb.com/v0/callsign/'+encodeURIComponent(cs));if(rr.ok){route=(await rr.json()).response?.flightroute||null;}if(rr.ok||rr.status===404){routeCache.set(cs,{route,at:now});if(routeCache.size>100)routeCache.delete(routeCache.keys().next().value);}}catch{/* Position remains usable without route. */}}
   }
-  const fields=['hex','flight','lat','lon','alt_baro','gs','track','seen_pos','seen','t','r'];
+  const fields=['hex','flight','lat','lon','alt_baro','gs','track','true_heading','mag_heading','seen_pos','seen','t','r'];
   const media=await photoPromise;
   const identity=resolveIdentity(a,route);const alternative=await routeSetPromise;const selectedRoute=checkedRoute(a,alternative,'ADSB.im')||checkedRoute(a,route,'ADSBDB');
   return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:selectedRoute,identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source,route:selectedRoute?.source||'rejected or unavailable'}});

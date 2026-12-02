@@ -37,7 +37,7 @@ public:
   // 1 = flight; 0 = no eligible flight; negative = fetch/parse error.
   int fetch(Location center,double radiusKm,Flight& flight){
     flight=Flight{};JsonDocument doc,filter;
-    for(auto k:{"hex","flight","lat","lon","alt_baro","gs","track","seen_pos","seen","t","r"})filter["ac"][0][k]=true;
+    for(auto k:{"hex","flight","lat","lon","alt_baro","gs","track","true_heading","mag_heading","seen_pos","seen","t","r"})filter["ac"][0][k]=true;
     String suffix="/lat/"+String(center.lat,5)+"/lon/"+String(center.lon,5)+"/dist/"+String((int)ceil(radiusKm/1.852));
     auto lookup=[&](const char *base,const char *source)->int {
       doc.clear();flight=Flight{};flight.source=source;
@@ -45,7 +45,7 @@ public:
       if(!doc["ac"].is<JsonArray>())return -13;
     double best=1e9;
     for(JsonObjectConst row:doc["ac"].as<JsonArrayConst>()){
-      Aircraft a;a.pos.lat=number(row["lat"]);a.pos.lon=number(row["lon"]);a.hex=str(row["hex"]);a.callsign=cleanCallsign(str(row["flight"]));a.type=str(row["t"]);a.registration=str(row["r"]);a.altitude=number(row["alt_baro"]);a.ground=str(row["alt_baro"])=="ground";a.speed=number(row["gs"]);a.track=number(row["track"]);a.seenPos=number(row["seen_pos"]);a.seen=number(row["seen"]);
+      Aircraft a;a.pos.lat=number(row["lat"]);a.pos.lon=number(row["lon"]);a.hex=str(row["hex"]);a.callsign=cleanCallsign(str(row["flight"]));a.type=str(row["t"]);a.registration=str(row["r"]);a.altitude=number(row["alt_baro"]);a.ground=str(row["alt_baro"])=="ground";a.speed=number(row["gs"]);a.track=number(row["track"]);a.trueHeading=number(row["true_heading"]);a.magHeading=number(row["mag_heading"]);a.seenPos=number(row["seen_pos"]);a.seen=number(row["seen"]);
       if(!eligible(a,center,radiusKm))continue;double d=distanceKm(center,a.pos);if(d<best){best=d;flight.aircraft=a;flight.distance=d;}
     }
 
@@ -66,10 +66,10 @@ public:
       JsonDocument route;int rc=jsonGet(String("https://api.adsbdb.com/v0/callsign/")+cs.c_str(),route);
       if(rc==200){JsonVariantConst r=route["response"]["flightroute"];if(!r.isNull()){origin=airport(r["origin"]);destination=airport(r["destination"]);originPos=airportPosition(r["origin"]);destinationPos=airportPosition(r["destination"]);airline=str(r["airline"]["name"]);airlineIcao=str(r["airline"]["icao"]);airlineIata=str(r["airline"]["iata"]);numberCode=cleanCallsign(str(r["callsign_iata"]));found=!origin.code.empty()&&!destination.code.empty();}}
     }
-    flight.routeFound=found&&routePlausible(flight.aircraft,originPos,destinationPos);if(flight.routeFound){flight.origin=origin;flight.destination=destination;flight.routeSource="ADSBDB";}
+    flight.routeFound=found&&routePlausible(flight.aircraft,originPos,destinationPos);if(flight.routeFound){flight.origin=origin;flight.destination=destination;flight.routeSource="ADSBDB";flight.routeOrigin=originPos;flight.routeDestination=destinationPos;}
     std::string key=flight.aircraft.hex+"|"+cs;unsigned long n=millis();bool goodCache=routeSetFound&&key==routeSetKey&&n-routeSetAt<180000UL&&routePlausible(flight.aircraft,rsO,rsD);
     if(!goodCache&&(!routeSetTried||n-routeSetAt>=30000UL)&&(key!=routeSetKey||n-routeSetAt>=120000UL)){routeSetTried=true;routeSetAt=n;routeSetKey=key;routeSetFound=false;JsonDocument rs;if(postRouteSet(flight.aircraft,rs)==200){for(JsonVariantConst row:rs.as<JsonArrayConst>()){if(cleanCallsign(str(row["callsign"]))!=cs)continue;JsonVariantConst p=row["plausible"];if(!(p.as<bool>()))continue;JsonArrayConst airports=row["_airports"].as<JsonArrayConst>();if(airports.size()!=2)continue;rsOrigin=routeSetAirport(airports[0]);rsDestination=routeSetAirport(airports[1]);rsO=routeSetPosition(airports[0]);rsD=routeSetPosition(airports[1]);routeSetFound=!rsOrigin.code.empty()&&!rsDestination.code.empty()&&routePlausible(flight.aircraft,rsO,rsD);break;}}}
-    if(routeSetFound&&key==routeSetKey&&millis()-routeSetAt<180000UL&&routePlausible(flight.aircraft,rsO,rsD)){flight.routeFound=true;flight.origin=rsOrigin;flight.destination=rsDestination;flight.routeSource="ADSB.im";}std::string prefix=cs.size()>=3?cs.substr(0,3):"";bool match=!prefix.empty()&&prefix==airlineIcao;
+    if(routeSetFound&&key==routeSetKey&&millis()-routeSetAt<180000UL&&routePlausible(flight.aircraft,rsO,rsD)){flight.routeFound=true;flight.origin=rsOrigin;flight.destination=rsDestination;flight.routeSource="ADSB.im";flight.routeOrigin=rsO;flight.routeDestination=rsD;}std::string prefix=cs.size()>=3?cs.substr(0,3):"";bool match=!prefix.empty()&&prefix==airlineIcao;
     if(prefix=="CSW"){flight.airline="Chair Airlines";flight.operatorName="Chair Airlines AG";}
     else if(match){flight.airline=airline;}
     return 1;
