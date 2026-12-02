@@ -8,9 +8,38 @@ const num=n=>typeof n==='number'&&Number.isFinite(n);
 function airportPoint(a){const lat=a?.latitude,lon=a?.longitude;return num(lat)&&num(lon)&&Math.abs(lat)<=90&&Math.abs(lon)<=180?{lat,lon}:null;}
 function plausible(a,r){const o=airportPoint(r?.origin),d=airportPoint(r?.destination);if(!o||!d)return false;const leg=distance(o.lat,o.lon,d),left=distance(a.lat,a.lon,o),right=distance(a.lat,a.lon,d);return leg>0&&left+right<=Math.max(leg*1.35,leg+150);}
 function checkedRoute(a,r){if(!r)return null;if(plausible(a,r))return {...r,plausible:true};return {airline:r.airline,callsign_iata:r.callsign_iata,plausible:false};}
+// Verified ICAO identity overrides; never infer operator from a conflicting route record.
+const aliases={CSW:{name:'Chair Airlines',operator:'Chair Airlines AG',iata:'CS',icao:'CSW'}};
+function resolveIdentity(a,r){
+ const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,''),prefix=/^[A-Z]{3}/.test(cs)?cs.slice(0,3):'';
+ const known=Object.prototype.hasOwnProperty.call(aliases,prefix)?aliases[prefix]:null;
+ const airline=r?.airline;
+ const match=!!prefix&&String(airline?.icao||'').toUpperCase()===prefix;
+ const identity=known?{...known}:match?{name:airline.name||cs,operator:null,iata:/^[A-Z0-9]{2}$/.test(String(airline.iata||'').toUpperCase())?String(airline.iata).toUpperCase():null,icao:prefix}:{name:cs||a.hex||'Unknown aircraft',operator:null,iata:null,icao:prefix||null};
+ const flight=String(r?.callsign_iata||'').trim().toUpperCase().replace(/\s/g,'');
+ identity.flightNumber=match&&identity.iata&&flight.startsWith(identity.iata)&&/^[A-Z0-9]{3,12}$/.test(flight)?flight:null;
+ identity.callsign=cs;
+ identity.source=known?'verified ICAO override':match?'ADSBDB / callsign match':'callsign only';
+ return identity;
+}
 function safePhotoUrl(raw,kind){try{const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.port)return false;return kind==='image'?(u.hostname==='plnspttrs.net'||u.hostname.endsWith('.plnspttrs.net')):((u.hostname==='www.planespotters.net'||u.hostname==='planespotters.net')&&u.pathname.startsWith('/photo/'));}catch{return false;}}
 function selectPhoto(data){if(!Array.isArray(data?.photos))return null;for(const p of data.photos){const src=p?.thumbnail?.src||p?.thumbnail_large?.src;if(safePhotoUrl(src,'image')&&safePhotoUrl(p?.link,'page')&&typeof p.photographer==='string'&&p.photographer.trim())return {src,link:p.link,photographer:p.photographer.trim().slice(0,160)};}return null;}
-async function aircraftPhoto(a){const reg=String(a.r||'').trim().toUpperCase(),hex=String(a.hex||'').trim().toUpperCase();const path=/^[A-Z0-9][A-Z0-9-]{1,14}$/.test(reg)?'reg/'+encodeURIComponent(reg):/^[A-F0-9]{6}$/.test(hex)?'hex/'+hex:null;if(!path)return null;try{const res=await fetch('https://api.planespotters.net/pub/photos/'+path,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(3500),redirect:'error'});return res.ok?selectPhoto(await res.json()):null;}catch{return null;}}
+const photoCache=new Map();
+async function aircraftPhoto(a){
+ const reg=String(a.r||'').trim().toUpperCase(),hex=String(a.hex||'').trim().toUpperCase();
+ const keys=[];if(/^[A-Z0-9][A-Z0-9-]{1,14}$/.test(reg))keys.push('reg/'+encodeURIComponent(reg));if(/^[A-F0-9]{6}$/.test(hex))keys.push('hex/'+hex);
+ if(!keys.length)return {photo:null,status:'no registration or hex'};
+ const cacheKey=keys.join('|'),hit=photoCache.get(cacheKey);
+ if(hit&&Date.now()-hit.at<(hit.photo?3600000:120000))return {photo:hit.photo,status:hit.status+' (cached)'};
+ let status='no matching photo';const deadline=Date.now()+5000;
+ for(const path of keys){const remaining=deadline-Date.now();if(remaining<200){status='photo lookup timeout';break;}
+  try{const res=await fetch('https://api.planespotters.net/pub/photos/'+path,{headers:{Accept:'application/json','User-Agent':'SkyDesk/0.12 (private flight display; https://github.com/nikgroll/SkyDesk)'},signal:AbortSignal.timeout(Math.min(2500,remaining)),redirect:'error'});
+   if(!res.ok){status='Planespotters HTTP '+res.status;if(res.status===429||res.status===403)break;continue;}
+   const photo=selectPhoto(await res.json());if(photo){const entry={photo,status:'photo by '+path.split('/')[0],at:Date.now()};photoCache.set(cacheKey,entry);if(photoCache.size>100)photoCache.delete(photoCache.keys().next().value);return entry;}
+  }catch{status='photo network error or timeout';}
+ }
+ const entry={photo:null,status,at:Date.now()};photoCache.set(cacheKey,entry);if(photoCache.size>100)photoCache.delete(photoCache.keys().next().value);return entry;
+}
 async function get(url){return fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(7000),redirect:'error'});}
 async function positions(source,lat,lon){
  const suffix='/lat/'+lat.toFixed(5)+'/lon/'+lon.toFixed(5)+'/dist/54';
@@ -63,6 +92,8 @@ export default async function handler(req,res){
    else{try{const rr=await get('https://api.adsbdb.com/v0/callsign/'+encodeURIComponent(cs));if(rr.ok){route=(await rr.json()).response?.flightroute||null;}if(rr.ok||rr.status===404){routeCache.set(cs,{route,at:now});if(routeCache.size>100)routeCache.delete(routeCache.keys().next().value);}}catch{/* Position remains usable without route. */}}
   }
   const fields=['hex','flight','lat','lon','alt_baro','gs','track','seen_pos','seen','t','r'];
-  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:checkedRoute(a,route),photo:await photoPromise,diagnostics});
+  const media=await photoPromise;
+  const identity=resolveIdentity(a,route);
+  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:checkedRoute(a,route),identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source}});
  }catch{return reply(res,502,{error:'Datenanbieter derzeit nicht erreichbar.'});}
 }

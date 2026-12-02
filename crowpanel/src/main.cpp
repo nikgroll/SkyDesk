@@ -11,7 +11,7 @@
 using namespace sky;
 CrowPanel lcd; FlightApi api; Preferences prefs; Location center;
 static lv_disp_draw_buf_t drawBuffer; static lv_disp_drv_t driver;
-static lv_obj_t *statusLabel,*airline,*ident,*from,*to,*fromCity,*toCity,*fromName,*toName,*alt,*speed,*dist,*track,*foot;
+static lv_obj_t *statusLabel,*airline,*ident,*operatorLabel,*from,*to,*fromCity,*toCity,*fromName,*toName,*alt,*speed,*dist,*track,*foot;
 static const uint32_t BG=0x0b1521, FG=0xe8eef5, MUTED=0x93a9bf, ACCENT=0x5ed8bd;
 static unsigned long nextFetch=0,lastTick=0;
 static void flush(lv_disp_drv_t *drv,const lv_area_t *a,lv_color_t *pixels){lcd.startWrite();lcd.pushImage(a->x1,a->y1,a->x2-a->x1+1,a->y2-a->y1+1,reinterpret_cast<lgfx::rgb565_t*>(pixels));lcd.endWrite();lv_disp_flush_ready(drv);}
@@ -21,7 +21,7 @@ static void makeUi(){lv_obj_set_style_bg_color(lv_scr_act(),lv_color_hex(BG),0);
  rect(0,0,800,4,ACCENT);rect(24,56,752,100,0x152333,10);rect(24,168,752,168,0x152333,10);
  const int cards[]={24,214,404,598};for(int x:cards)rect(x,348,178,88,0x152333,10);
  label(24,16,520,&lv_font_montserrat_20,FG,"SKYDESK / AIR TRAFFIC");statusLabel=label(576,16,200,&lv_font_montserrat_20,ACCENT,"STARTING",LV_TEXT_ALIGN_RIGHT);
- airline=label(40,68,720,&lv_font_montserrat_28,FG,"SkyDesk");ident=label(40,111,720,&lv_font_montserrat_20,MUTED,"CrowPanel 5.0 / V0.11");
+ airline=label(40,68,720,&lv_font_montserrat_28,FG,"SkyDesk");ident=label(40,111,720,&lv_font_montserrat_20,MUTED,"CrowPanel 5.0 / V0.12");operatorLabel=label(40,105,720,&lv_font_montserrat_14,MUTED,"");lv_obj_add_flag(operatorLabel,LV_OBJ_FLAG_HIDDEN);
  label(40,181,272,&lv_font_montserrat_14,MUTED,"DEPARTURE");label(488,181,272,&lv_font_montserrat_14,MUTED,"ARRIVAL",LV_TEXT_ALIGN_RIGHT);
  from=label(40,204,288,&lv_font_montserrat_48,FG,"--");to=label(472,204,288,&lv_font_montserrat_48,FG,"--",LV_TEXT_ALIGN_RIGHT);
  rect(344,240,112,2,0x456578);rect(384,220,40,40,0x152333);label(384,220,40,&lv_font_montserrat_28,ACCENT,">",LV_TEXT_ALIGN_CENTER);
@@ -34,7 +34,7 @@ static std::string aircraftName(const std::string &code){static const struct {co
 static void tick(){unsigned long n=millis();lv_tick_inc(n-lastTick);lastTick=n;lv_timer_handler();}
 static void text(lv_obj_t *obj,const std::string& value){lv_label_set_text(obj,value.empty()?"--":value.c_str());}
 static std::string metric(double n,const char *unit,int decimals=0){if(!std::isfinite(n))return "--";char s[48];snprintf(s,sizeof(s),"%.*f",decimals,n);std::string value=s;auto dot=value.find('.');size_t end=dot==std::string::npos?value.size():dot;size_t first=value[0]=='-'?1:0;while(end>first+3){end-=3;value.insert(end,",");}return value+(std::string(unit)=="°"?"":" ")+unit;}
-static void render(const Flight& f,const char *state,const char *note){lv_label_set_text(statusLabel,state);text(airline,f.airline.empty()?f.aircraft.callsign:f.airline);std::string info=f.flightNumber.empty()?f.aircraft.callsign:f.flightNumber;if(!f.aircraft.type.empty())info+="  /  "+aircraftName(f.aircraft.type);if(!f.aircraft.registration.empty())info+="  /  "+f.aircraft.registration;text(ident,info);text(from,f.origin.code);text(to,f.destination.code);text(fromCity,f.origin.city);text(toCity,f.destination.city);text(fromName,f.origin.name);text(toName,f.destination.name);text(alt,metric(f.aircraft.altitude,"ft"));text(speed,metric(f.aircraft.speed,"kt"));text(dist,metric(f.distance,"km",1));text(track,metric(f.aircraft.track,"°"));lv_label_set_text(foot,note);tick();}
+static void render(const Flight& f,const char *state,const char *note){lv_label_set_text(statusLabel,state);text(airline,f.airline.empty()?f.aircraft.callsign:f.airline);std::string info=f.flightNumber.empty()?f.aircraft.callsign:f.flightNumber;if(!f.aircraft.type.empty())info+="  /  "+aircraftName(f.aircraft.type);if(!f.aircraft.registration.empty())info+="  /  "+f.aircraft.registration;text(ident,info);if(!f.operatorName.empty()&&f.operatorName!=f.airline){text(operatorLabel,"Operator: "+f.operatorName);lv_obj_clear_flag(operatorLabel,LV_OBJ_FLAG_HIDDEN);lv_obj_set_y(ident,128);lv_obj_set_style_text_font(ident,&lv_font_montserrat_14,0);}else{lv_obj_add_flag(operatorLabel,LV_OBJ_FLAG_HIDDEN);lv_obj_set_y(ident,111);lv_obj_set_style_text_font(ident,&lv_font_montserrat_20,0);}text(from,f.origin.code);text(to,f.destination.code);text(fromCity,f.origin.city);text(toCity,f.destination.city);text(fromName,f.origin.name);text(toName,f.destination.name);text(alt,metric(f.aircraft.altitude,"ft"));text(speed,metric(f.aircraft.speed,"kt"));text(dist,metric(f.distance,"km",1));text(track,metric(f.aircraft.track,"°"));lv_label_set_text(foot,note);tick();}
 static Location parseLocation(const char *s){Location p;char *e=nullptr;double lat=strtod(s,&e);if(e==s||*e!=',')return p;const char *q=e+1;double lon=strtod(q,&e);if(e==q)return p;while(*e&&isspace((unsigned char)*e))++e;if(*e)return p;p.lat=lat;p.lon=lon;return p;}
 static void setupPortal(bool force){
  char coords[64]="";if(center.valid())snprintf(coords,sizeof(coords),"%.6f,%.6f",center.lat,center.lon);

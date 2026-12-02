@@ -22,7 +22,7 @@ inline Airport airport(JsonVariantConst a){Airport p; p.code=str(a["iata_code"])
 inline Location airportPosition(JsonVariantConst a){Location p;p.lat=number(a["latitude"]);p.lon=number(a["longitude"]);return p;}
 inline bool routePlausible(Location pos,Location o,Location d){double leg=distanceKm(o,d),left=distanceKm(pos,o),right=distanceKm(pos,d);return std::isfinite(leg)&&leg>0&&std::isfinite(left)&&std::isfinite(right)&&left+right<=std::max(leg*1.35,leg+150.0);}
 class FlightApi {
-  std::string cachedCall; Airport origin,destination;Location originPos,destinationPos;std::string airline,numberCode;bool found=false;unsigned long cacheAt=0,lastBackup=0;bool backupTried=false;
+  std::string cachedCall; Airport origin,destination;Location originPos,destinationPos;std::string airline,numberCode,airlineIcao,airlineIata;bool found=false;unsigned long cacheAt=0,lastBackup=0;bool backupTried=false;
 public:
   // 1 = flight; 0 = no eligible flight; negative = fetch/parse error.
   int fetch(Location center,double radiusKm,Flight& flight){
@@ -52,11 +52,14 @@ public:
     if(result<=0)return result;
     auto cs=flight.aircraft.callsign;if(cs.empty())return 1;
     if(cs!=cachedCall||millis()-cacheAt>(found?900000UL:300000UL)){
-      cachedCall=cs;cacheAt=millis();found=false;origin=Airport{};destination=Airport{};originPos=Location{};destinationPos=Location{};airline.clear();numberCode.clear();
+      cachedCall=cs;cacheAt=millis();found=false;origin=Airport{};destination=Airport{};originPos=Location{};destinationPos=Location{};airline.clear();numberCode.clear();airlineIcao.clear();airlineIata.clear();
       JsonDocument route;int rc=jsonGet(String("https://api.adsbdb.com/v0/callsign/")+cs.c_str(),route);
-      if(rc==200){JsonVariantConst r=route["response"]["flightroute"];if(!r.isNull()){origin=airport(r["origin"]);destination=airport(r["destination"]);originPos=airportPosition(r["origin"]);destinationPos=airportPosition(r["destination"]);airline=str(r["airline"]["name"]);numberCode=str(r["callsign_iata"]);found=!origin.code.empty()&&!destination.code.empty();}}
+      if(rc==200){JsonVariantConst r=route["response"]["flightroute"];if(!r.isNull()){origin=airport(r["origin"]);destination=airport(r["destination"]);originPos=airportPosition(r["origin"]);destinationPos=airportPosition(r["destination"]);airline=str(r["airline"]["name"]);airlineIcao=str(r["airline"]["icao"]);airlineIata=str(r["airline"]["iata"]);numberCode=cleanCallsign(str(r["callsign_iata"]));found=!origin.code.empty()&&!destination.code.empty();}}
     }
-    flight.routeFound=found&&routePlausible(flight.aircraft.pos,originPos,destinationPos);if(flight.routeFound){flight.origin=origin;flight.destination=destination;}flight.airline=airline;flight.flightNumber=numberCode;return 1;
+    flight.routeFound=found&&routePlausible(flight.aircraft.pos,originPos,destinationPos);if(flight.routeFound){flight.origin=origin;flight.destination=destination;}std::string prefix=cs.size()>=3?cs.substr(0,3):"";bool match=!prefix.empty()&&prefix==airlineIcao;
+    if(prefix=="CSW"){flight.airline="Chair Airlines";flight.operatorName="Chair Airlines AG";if(match&&numberCode.size()>2&&numberCode.compare(0,2,"CS")==0)flight.flightNumber=numberCode;}
+    else if(match){flight.airline=airline;if(airlineIata.size()==2&&numberCode.size()>2&&numberCode.compare(0,2,airlineIata)==0)flight.flightNumber=numberCode;}
+    return 1;
   }
 };
 }
