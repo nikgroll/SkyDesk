@@ -8,6 +8,9 @@ const num=n=>typeof n==='number'&&Number.isFinite(n);
 function airportPoint(a){const lat=a?.latitude,lon=a?.longitude;return num(lat)&&num(lon)&&Math.abs(lat)<=90&&Math.abs(lon)<=180?{lat,lon}:null;}
 function plausible(a,r){const o=airportPoint(r?.origin),d=airportPoint(r?.destination);if(!o||!d)return false;const leg=distance(o.lat,o.lon,d),left=distance(a.lat,a.lon,o),right=distance(a.lat,a.lon,d);return leg>0&&left+right<=Math.max(leg*1.35,leg+150);}
 function checkedRoute(a,r){if(!r)return null;if(plausible(a,r))return {...r,plausible:true};return {airline:r.airline,callsign_iata:r.callsign_iata,plausible:false};}
+function safePhotoUrl(raw,kind){try{const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.port)return false;return kind==='image'?(u.hostname==='plnspttrs.net'||u.hostname.endsWith('.plnspttrs.net')):((u.hostname==='www.planespotters.net'||u.hostname==='planespotters.net')&&u.pathname.startsWith('/photo/'));}catch{return false;}}
+function selectPhoto(data){if(!Array.isArray(data?.photos))return null;for(const p of data.photos){const src=p?.thumbnail?.src||p?.thumbnail_large?.src;if(safePhotoUrl(src,'image')&&safePhotoUrl(p?.link,'page')&&typeof p.photographer==='string'&&p.photographer.trim())return {src,link:p.link,photographer:p.photographer.trim().slice(0,160)};}return null;}
+async function aircraftPhoto(a){const reg=String(a.r||'').trim().toUpperCase(),hex=String(a.hex||'').trim().toUpperCase();const path=/^[A-Z0-9][A-Z0-9-]{1,14}$/.test(reg)?'reg/'+encodeURIComponent(reg):/^[A-F0-9]{6}$/.test(hex)?'hex/'+hex:null;if(!path)return null;try{const res=await fetch('https://api.planespotters.net/pub/photos/'+path,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(3500),redirect:'error'});return res.ok?selectPhoto(await res.json()):null;}catch{return null;}}
 async function get(url){return fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(7000),redirect:'error'});}
 export default async function handler(req,res){
  if(req.method!=='POST'){res.setHeader('Allow','POST');return reply(res,405,{error:'POST required'});}
@@ -33,6 +36,7 @@ export default async function handler(req,res){
   const data=await up.json();if(!Array.isArray(data.ac))return reply(res,502,{error:'Unbekanntes ADSB.lol-Datenformat.'});
   const a=data.ac.filter(a=>num(a.lat)&&num(a.lon)&&a.alt_baro!=='ground'&&num(a.seen_pos)&&a.seen_pos>=0&&a.seen_pos<=60&&(!num(a.seen)||a.seen>=0&&a.seen<=60)).map(a=>({...a,distance:distance(lat,lon,a)})).filter(a=>a.distance<=50).sort((a,b)=>a.distance-b.distance)[0];
   if(!a)return remember({ac:[],route:null});
+  const photoPromise=aircraftPhoto(a);
   const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;
   if(/^[A-Z0-9]{1,12}$/.test(cs)){
    const cached=routeCache.get(cs);
@@ -40,6 +44,6 @@ export default async function handler(req,res){
    else{try{const rr=await get('https://api.adsbdb.com/v0/callsign/'+encodeURIComponent(cs));if(rr.ok){route=(await rr.json()).response?.flightroute||null;}if(rr.ok||rr.status===404){routeCache.set(cs,{route,at:now});if(routeCache.size>100)routeCache.delete(routeCache.keys().next().value);}}catch{/* Position remains usable without route. */}}
   }
   const fields=['hex','flight','lat','lon','alt_baro','gs','track','seen_pos','seen','t','r'];
-  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:checkedRoute(a,route)});
+  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:checkedRoute(a,route),photo:await photoPromise});
  }catch{return reply(res,502,{error:'Datenanbieter derzeit nicht erreichbar.'});}
 }
