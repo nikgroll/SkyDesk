@@ -15,5 +15,5 @@ struct Aircraft { Location pos; std::string hex, callsign, type, registration; d
 inline bool eligible(const Aircraft &a,Location center,double radius) { double d=distanceKm(center,a.pos); return !a.ground&&std::isfinite(d)&&d<=radius&&std::isfinite(a.seenPos)&&a.seenPos>=0&&a.seenPos<=60&&(!std::isfinite(a.seen)|| (a.seen>=0&&a.seen<=60)); }
 inline std::string cleanCallsign(const std::string& raw){std::string s;for(unsigned char c:raw){if(std::isspace(c))continue;if(!std::isalnum(c))return {};s+=static_cast<char>(std::toupper(c));}return s.size()<=12?s:std::string{};}
 struct Airport { std::string code,city,name; };
-struct Flight { Aircraft aircraft; Airport origin,destination; std::string airline,flightNumber,source,operatorName; double distance=NAN; bool routeFound=false; };
+struct Flight { Aircraft aircraft; Airport origin,destination; std::string airline,flightNumber,source,operatorName,routeSource; double distance=NAN; bool routeFound=false; };
 }

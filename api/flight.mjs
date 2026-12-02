@@ -6,8 +6,20 @@ function reply(res,status,data){res.setHeader('Cache-Control','private, no-store
 function distance(lat,lon,a){const r=Math.PI/180,h=Math.sin((a.lat-lat)*r/2)**2+Math.cos(lat*r)*Math.cos(a.lat*r)*Math.sin((a.lon-lon)*r/2)**2;return 12742*Math.asin(Math.sqrt(Math.max(0,Math.min(1,h))));}
 const num=n=>typeof n==='number'&&Number.isFinite(n);
 function airportPoint(a){const lat=a?.latitude,lon=a?.longitude;return num(lat)&&num(lon)&&Math.abs(lat)<=90&&Math.abs(lon)<=180?{lat,lon}:null;}
-function plausible(a,r){const o=airportPoint(r?.origin),d=airportPoint(r?.destination);if(!o||!d)return false;const leg=distance(o.lat,o.lon,d),left=distance(a.lat,a.lon,o),right=distance(a.lat,a.lon,d);return leg>0&&left+right<=Math.max(leg*1.35,leg+150);}
-function checkedRoute(a,r){if(!r)return null;if(plausible(a,r))return {...r,plausible:true};return {airline:r.airline,callsign_iata:r.callsign_iata,plausible:false};}
+function bearing(a,b){const r=Math.PI/180,dl=(b.lon-a.lon)*r;return (Math.atan2(Math.sin(dl)*Math.cos(b.lat*r),Math.cos(a.lat*r)*Math.sin(b.lat*r)-Math.sin(a.lat*r)*Math.cos(b.lat*r)*Math.cos(dl))/r+360)%360;}
+function angleDiff(a,b){return Math.abs(((a-b+540)%360)-180);}
+function plausible(a,r){const o=airportPoint(r?.origin),d=airportPoint(r?.destination);if(!o||!d)return false;const leg=distance(o.lat,o.lon,d),left=distance(a.lat,a.lon,o),right=distance(a.lat,a.lon,d);if(!(leg>0&&left+right<=Math.max(leg*1.35,leg+150)))return false;if(!num(a.track)||a.track<0||a.track>=360)return false;return right<=80||angleDiff(a.track,bearing(a,d))<=65;}
+function checkedRoute(a,r,source){return r&&plausible(a,r)?{origin:r.origin,destination:r.destination,plausible:true,source}:null;}
+const routeSetCache=new Map();let lastRouteSet=0;
+function normalizeAirport(a){if(!a||!num(a.lat)||!num(a.lon))return null;const code=String(a.iata||a.icao||'').toUpperCase();if(!/^[A-Z0-9]{3,4}$/.test(code))return null;return {iata_code:a.iata||null,icao_code:a.icao||null,municipality:typeof a.location==='string'?a.location:'',name:typeof a.name==='string'?a.name:'',latitude:a.lat,longitude:a.lon};}
+async function routeSet(a,cs){
+ const key=String(a.hex||'')+'|'+cs,now=Date.now(),hit=routeSetCache.get(key);
+ if(hit&&now-hit.at<(hit.route?180000:120000)&&(!hit.route||plausible(a,hit.route)))return hit.route;
+ if(now-lastRouteSet<30000)return null;lastRouteSet=now;
+ let route=null;
+ try{const response=await fetch('https://adsb.im/api/0/routeset',{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json'},body:JSON.stringify({planes:[{callsign:cs,lat:a.lat,lng:a.lon}]}),signal:AbortSignal.timeout(3500),redirect:'error'});if(response.ok){const rows=await response.json();const row=Array.isArray(rows)?rows.find(x=>String(x?.callsign||'').trim().toUpperCase()===cs):null;const airports=row?._airports;if((row?.plausible===true||row?.plausible===1)&&Array.isArray(airports)&&airports.length===2){const candidate={origin:normalizeAirport(airports[0]),destination:normalizeAirport(airports[1])};if(plausible(a,candidate))route=candidate;}}}catch{}
+ routeSetCache.set(key,{at:now,route});if(routeSetCache.size>100)routeSetCache.delete(routeSetCache.keys().next().value);return route;
+}
 // Verified ICAO identity overrides; never infer operator from a conflicting route record.
 const aliases={CSW:{name:'Chair Airlines',operator:'Chair Airlines AG',iata:'CS',icao:'CSW'}};
 function resolveIdentity(a,r){
@@ -17,7 +29,7 @@ function resolveIdentity(a,r){
  const match=!!prefix&&String(airline?.icao||'').toUpperCase()===prefix;
  const identity=known?{...known}:match?{name:airline.name||cs,operator:null,iata:/^[A-Z0-9]{2}$/.test(String(airline.iata||'').toUpperCase())?String(airline.iata).toUpperCase():null,icao:prefix}:{name:cs||a.hex||'Unknown aircraft',operator:null,iata:null,icao:prefix||null};
  const flight=String(r?.callsign_iata||'').trim().toUpperCase().replace(/\s/g,'');
- identity.flightNumber=match&&identity.iata&&flight.startsWith(identity.iata)&&/^[A-Z0-9]{3,12}$/.test(flight)?flight:null;
+ identity.flightNumber=null; // ADSB callsign is not necessarily the scheduled flight number.
  identity.callsign=cs;
  identity.source=known?'verified ICAO override':match?'ADSBDB / callsign match':'callsign only';
  return identity;
@@ -85,15 +97,15 @@ export default async function handler(req,res){
   const diagnostics={...chosen.diagnostics,primary:primary.error||'OK',fallback:fallbackState};
   if(!a)return remember({ac:[],route:null,diagnostics});
   const photoPromise=aircraftPhoto(a);
-  const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;
-  if(/^[A-Z0-9]{1,12}$/.test(cs)){
+  const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;const validCs=/^[A-Z0-9]{1,12}$/.test(cs);const routeSetPromise=validCs?routeSet(a,cs):Promise.resolve(null);
+  if(validCs){
    const cached=routeCache.get(cs);
    if(cached&&now-cached.at<(cached.route?900000:300000))route=cached.route;
    else{try{const rr=await get('https://api.adsbdb.com/v0/callsign/'+encodeURIComponent(cs));if(rr.ok){route=(await rr.json()).response?.flightroute||null;}if(rr.ok||rr.status===404){routeCache.set(cs,{route,at:now});if(routeCache.size>100)routeCache.delete(routeCache.keys().next().value);}}catch{/* Position remains usable without route. */}}
   }
   const fields=['hex','flight','lat','lon','alt_baro','gs','track','seen_pos','seen','t','r'];
   const media=await photoPromise;
-  const identity=resolveIdentity(a,route);
-  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:checkedRoute(a,route),identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source}});
+  const identity=resolveIdentity(a,route);const alternative=await routeSetPromise;const selectedRoute=checkedRoute(a,alternative,'ADSB.im')||checkedRoute(a,route,'ADSBDB');
+  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:selectedRoute,identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source,route:selectedRoute?.source||'rejected or unavailable'}});
  }catch{return reply(res,502,{error:'Datenanbieter derzeit nicht erreichbar.'});}
 }
