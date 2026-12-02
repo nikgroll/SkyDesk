@@ -26,7 +26,7 @@ public:
   int fetch(Location center,double radiusKm,Flight& flight){
     flight=Flight{};JsonDocument doc,filter;
     for(auto k:{"hex","flight","lat","lon","alt_baro","gs","track","seen_pos","seen","t","r"})filter["ac"][0][k]=true;
-    String url="https://api.adsb.lol/v2/point/"+String(center.lat,5)+"/"+String(center.lon,5)+"/"+String((int)ceil(radiusKm/1.852));
+    String url="https://api.adsb.lol/v2/lat/"+String(center.lat,5)+"/lon/"+String(center.lon,5)+"/dist/"+String((int)ceil(radiusKm/1.852));
     int code=jsonGet(url,doc,&filter);if(code!=200)return code>0?-code:code;
     if(!doc["ac"].is<JsonArray>())return -13;
     double best=1e9;

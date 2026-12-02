@@ -1,33 +1,36 @@
-import { timingSafeEqual } from 'node:crypto';
-
-// Same-origin, read-only test gateway for two fixed providers. Never accept arbitrary URLs.
-function reply(res,status,data){
- res.setHeader('Cache-Control','private, no-store');
- return res.status(status).json(data);
-}
+// Password-free read-only preview. Fixed upstreams, no paid credentials.
+// Limits below are per warm function instance, not distributed hard quotas.
+const ipLimits=new Map(),routeCache=new Map();
+let windowStart=Date.now(),calls=0;
+function reply(res,status,data){res.setHeader('Cache-Control','private, no-store');return res.status(status).json(data);}
+function distance(lat,lon,a){const r=Math.PI/180,h=Math.sin((a.lat-lat)*r/2)**2+Math.cos(lat*r)*Math.cos(a.lat*r)*Math.sin((a.lon-lon)*r/2)**2;return 12742*Math.asin(Math.sqrt(Math.max(0,Math.min(1,h))));}
+const num=n=>typeof n==='number'&&Number.isFinite(n);
+async function get(url){return fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(7000),redirect:'error'});}
 export default async function handler(req,res){
  if(req.method!=='POST'){res.setHeader('Allow','POST');return reply(res,405,{error:'POST required'});}
- const token=process.env.SKYDESK_PREVIEW_TOKEN;
- if(!token||token.length<16)return reply(res,503,{error:'Vorschau-Code am Server noch nicht eingerichtet.'});
- const actual=Buffer.from(String(req.headers.authorization||''));const expected=Buffer.from('Bearer '+token);
- if(actual.length!==expected.length||!timingSafeEqual(actual,expected))return reply(res,401,{error:'Vorschau-Code falsch oder fehlt.'});
- let body=req.body;
- if(typeof body==='string'){try{body=JSON.parse(body);}catch{return reply(res,400,{error:'Ungültige Anfrage.'});}}
- if(!body||typeof body!=='object')return reply(res,400,{error:'Ungültige Anfrage.'});
- let url;const headers={'Accept':'application/json'};
- if(body.kind==='nearby'){
-   const {lat,lon}=body;
-   if(typeof lat!=='number'||typeof lon!=='number'||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)return reply(res,400,{error:'Ungültige Koordinaten.'});
-   url='https://api.adsb.lol/v2/point/'+lat.toFixed(5)+'/'+lon.toFixed(5)+'/6';
-   if(process.env.ADSB_LOL_API_KEY)headers['x-api-key']=process.env.ADSB_LOL_API_KEY;
- }else if(body.kind==='route'){
-   const cs=body.callsign;
-   if(typeof cs!=='string'||!/^[A-Z0-9]{1,12}$/.test(cs))return reply(res,400,{error:'Ungültiger Callsign.'});
-   url='https://api.adsbdb.com/v0/callsign/'+encodeURIComponent(cs);
- }else{return reply(res,400,{error:'Unbekannte Anfrage.'});}
+ const origin=req.headers.origin;
+ if(origin){let host;try{host=new URL(origin).host;}catch{return reply(res,403,{error:'Ungültiger Ursprung.'});}if(host!==req.headers.host)return reply(res,403,{error:'Nur SkyDesk-Vorschau erlaubt.'});}
+ let body=req.body;if(typeof body==='string'){try{body=JSON.parse(body);}catch{return reply(res,400,{error:'Ungültige Anfrage.'});}}
+ const {lat,lon}=body||{};
+ if(body?.kind!=='nearby'||!num(lat)||!num(lon)||Math.abs(lat)>90||Math.abs(lon)>180)return reply(res,400,{error:'Ungültige Koordinaten.'});
+ const now=Date.now();if(now-windowStart>=86400000){windowStart=now;calls=0;}
+ const ip=String(req.headers['x-vercel-forwarded-for']||req.headers['x-forwarded-for']||'unknown').split(',')[0].trim();
+ for(const [key,t] of ipLimits)if(now-t>=120000)ipLimits.delete(key);
+ if(calls>=480||ipLimits.has(ip)||ipLimits.size>=1000){res.setHeader('Retry-After','180');return reply(res,429,{error:'Abfragelimit erreicht. Automatischer Neuversuch in drei Minuten.'});}
+ ipLimits.set(ip,now);calls++;
  try{
-   const up=await fetch(url,{headers,signal:AbortSignal.timeout(10000),redirect:'error'});
-   if(!up.ok){const retry=up.headers.get('retry-after');if(retry)res.setHeader('Retry-After',retry);return reply(res,up.status===429?429:up.status===404?404:502,{error:up.status===429?'Anbieter-Kontingent erreicht.':('Datenanbieter HTTP '+up.status)});}
-   return reply(res,200,await up.json());
+  const up=await get('https://api.adsb.lol/v2/lat/'+lat.toFixed(5)+'/lon/'+lon.toFixed(5)+'/dist/6');
+  if(!up.ok){const retry=up.headers.get('retry-after');if(retry)res.setHeader('Retry-After',retry);return reply(res,up.status===429?429:502,{error:up.status===429?'ADSB.lol-Kontingent erreicht.':'ADSB.lol HTTP '+up.status});}
+  const data=await up.json();if(!Array.isArray(data.ac))return reply(res,502,{error:'Unbekanntes ADSB.lol-Datenformat.'});
+  const a=data.ac.filter(a=>num(a.lat)&&num(a.lon)&&a.alt_baro!=='ground'&&num(a.seen_pos)&&a.seen_pos>=0&&a.seen_pos<=60&&(!num(a.seen)||a.seen>=0&&a.seen<=60)).map(a=>({...a,distance:distance(lat,lon,a)})).filter(a=>a.distance<=10).sort((a,b)=>a.distance-b.distance)[0];
+  if(!a)return reply(res,200,{ac:[],route:null});
+  const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;
+  if(/^[A-Z0-9]{1,12}$/.test(cs)){
+   const cached=routeCache.get(cs);
+   if(cached&&now-cached.at<(cached.route?900000:300000))route=cached.route;
+   else{try{const rr=await get('https://api.adsbdb.com/v0/callsign/'+encodeURIComponent(cs));if(rr.ok){route=(await rr.json()).response?.flightroute||null;}if(rr.ok||rr.status===404){routeCache.set(cs,{route,at:now});if(routeCache.size>100)routeCache.delete(routeCache.keys().next().value);}}catch{/* Position remains usable without route. */}}
+  }
+  const fields=['hex','flight','lat','lon','alt_baro','gs','track','seen_pos','seen','t','r'];
+  return reply(res,200,{ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route});
  }catch{return reply(res,502,{error:'Datenanbieter derzeit nicht erreichbar.'});}
 }
