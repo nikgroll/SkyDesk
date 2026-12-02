@@ -22,21 +22,34 @@ inline Airport airport(JsonVariantConst a){Airport p; p.code=str(a["iata_code"])
 inline Location airportPosition(JsonVariantConst a){Location p;p.lat=number(a["latitude"]);p.lon=number(a["longitude"]);return p;}
 inline bool routePlausible(Location pos,Location o,Location d){double leg=distanceKm(o,d),left=distanceKm(pos,o),right=distanceKm(pos,d);return std::isfinite(leg)&&leg>0&&std::isfinite(left)&&std::isfinite(right)&&left+right<=std::max(leg*1.35,leg+150.0);}
 class FlightApi {
-  std::string cachedCall; Airport origin,destination;Location originPos,destinationPos;std::string airline,numberCode;bool found=false;unsigned long cacheAt=0;
+  std::string cachedCall; Airport origin,destination;Location originPos,destinationPos;std::string airline,numberCode;bool found=false;unsigned long cacheAt=0,lastBackup=0;bool backupTried=false;
 public:
   // 1 = flight; 0 = no eligible flight; negative = fetch/parse error.
   int fetch(Location center,double radiusKm,Flight& flight){
     flight=Flight{};JsonDocument doc,filter;
     for(auto k:{"hex","flight","lat","lon","alt_baro","gs","track","seen_pos","seen","t","r"})filter["ac"][0][k]=true;
-    String url="https://api.adsb.lol/v2/lat/"+String(center.lat,5)+"/lon/"+String(center.lon,5)+"/dist/"+String((int)ceil(radiusKm/1.852));
-    int code=jsonGet(url,doc,&filter);if(code!=200)return code>0?-code:code;
-    if(!doc["ac"].is<JsonArray>())return -13;
+    String suffix="/lat/"+String(center.lat,5)+"/lon/"+String(center.lon,5)+"/dist/"+String((int)ceil(radiusKm/1.852));
+    auto lookup=[&](const char *base,const char *source)->int {
+      doc.clear();flight=Flight{};flight.source=source;
+      int code=jsonGet(String(base)+suffix,doc,&filter);if(code!=200)return code>0?-code:code;
+      if(!doc["ac"].is<JsonArray>())return -13;
     double best=1e9;
     for(JsonObjectConst row:doc["ac"].as<JsonArrayConst>()){
       Aircraft a;a.pos.lat=number(row["lat"]);a.pos.lon=number(row["lon"]);a.hex=str(row["hex"]);a.callsign=cleanCallsign(str(row["flight"]));a.type=str(row["t"]);a.registration=str(row["r"]);a.altitude=number(row["alt_baro"]);a.ground=str(row["alt_baro"])=="ground";a.speed=number(row["gs"]);a.track=number(row["track"]);a.seenPos=number(row["seen_pos"]);a.seen=number(row["seen"]);
       if(!eligible(a,center,radiusKm))continue;double d=distanceKm(center,a.pos);if(d<best){best=d;flight.aircraft=a;flight.distance=d;}
     }
-    if(best==1e9)return 0;
+
+      return best==1e9?0:1;
+    };
+    int result=lookup("https://opendata.adsb.fi/api/v3","adsb.fi");
+    if(result<=0&&(!backupTried||millis()-lastBackup>=180000UL)){
+      Flight primary=flight;int primaryResult=result;
+      backupTried=true;lastBackup=millis();
+      int backup=lookup("https://api.adsb.lol/v2","ADSB.lol");
+      if(backup>0||(primaryResult<0&&backup==0))result=backup;
+      else{flight=primary;result=primaryResult;}
+    }
+    if(result<=0)return result;
     auto cs=flight.aircraft.callsign;if(cs.empty())return 1;
     if(cs!=cachedCall||millis()-cacheAt>(found?900000UL:300000UL)){
       cachedCall=cs;cacheAt=millis();found=false;origin=Airport{};destination=Airport{};originPos=Location{};destinationPos=Location{};airline.clear();numberCode.clear();
