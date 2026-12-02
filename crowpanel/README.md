@@ -27,3 +27,6 @@ Shared visual layout: dark navy panels, accent strip, large airport codes, dedic
 
 ## V0.5 — wider search
 Search the nearest eligible airborne aircraft within 50 km, using one ADSB.lol request per polling cycle (27 nautical miles, then filter to exactly 50 km horizontal distance). No increase in polling frequency. Browser and firmware use the same search radius; no-flight state still appears if no eligible aircraft is found. Native build and hardware verification are pending.
+
+## V0.6
+The preview returns a labelled cached response when the same IP requests a nearby location (within 2 km) within 180 seconds; cached results carry their original retrieval timestamp and are never labelled LIVE. The in-memory cache is best-effort per server instance, and limits remain. A 28 NM upstream search covers the entire 50 km circle. Browser and firmware reject database airport pairs if origin/destination coordinates are missing or if the sum of distances from aircraft to the airports exceeds max(1.35 times direct leg, direct leg + 150 km). This is only a geographic heuristic, not a confirmed flight plan. Airline metadata is retained. Build and live verification pending.
