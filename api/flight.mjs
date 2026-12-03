@@ -8,9 +8,11 @@ const num=n=>typeof n==='number'&&Number.isFinite(n);
 function airportPoint(a){const lat=a?.latitude,lon=a?.longitude;return num(lat)&&num(lon)&&Math.abs(lat)<=90&&Math.abs(lon)<=180?{lat,lon}:null;}
 function bearing(a,b){const r=Math.PI/180,dl=(b.lon-a.lon)*r;return (Math.atan2(Math.sin(dl)*Math.cos(b.lat*r),Math.cos(a.lat*r)*Math.sin(b.lat*r)-Math.sin(a.lat*r)*Math.cos(b.lat*r)*Math.cos(dl))/r+360)%360;}
 function angleDiff(a,b){return Math.abs(((a-b+540)%360)-180);}
-function plausible(a,r){const o=airportPoint(r?.origin),d=airportPoint(r?.destination);if(!o||!d)return false;const leg=distance(o.lat,o.lon,d),left=distance(a.lat,a.lon,o),right=distance(a.lat,a.lon,d);if(!(leg>0&&left+right<=Math.max(leg*1.35,leg+150)))return false;if(!num(a.track)||a.track<0||a.track>=360)return false;return right<=80||angleDiff(a.track,bearing(a,d))<=65;}
+function plausible(a,r){const o=airportPoint(r?.origin),d=airportPoint(r?.destination);if(!o||!d)return false;const leg=distance(o.lat,o.lon,d),left=distance(a.lat,a.lon,o),right=distance(a.lat,a.lon,d);if(!(leg>0&&left+right<=Math.max(leg*1.35,leg+150)))return false;const validAngle=n=>num(n)&&n>=0&&n<360;const hasTrack=validAngle(a.track);const hasTrueHeading=validAngle(a.true_heading)&&num(a.gs)&&a.gs>=120;
+ if(!hasTrack&&!hasTrueHeading)return false;
+ return hasTrack?(right<=80||angleDiff(a.track,bearing(a,d))<=65):angleDiff(a.true_heading,bearing(a,d))<=45;}
 function checkedRoute(a,r,source){return r&&plausible(a,r)?{origin:r.origin,destination:r.destination,plausible:true,source}:null;}
-const routeSetCache=new Map(),routeSetLimits=new Map();
+const routeSetCache=new Map(),routeSetLimits=new Map(),standingCache=new Map();let standingLast=0,standingBlockedUntil=0;
 function normalizeAirport(a){if(!a)return null;const lat=a.lat??a.latitude,lon=a.lon??a.lng??a.longitude;const code=String(a.iata||a.iata_code||a.icao||a.icao_code||'').toUpperCase();if(!num(lat)||!num(lon)||Math.abs(lat)>90||Math.abs(lon)>180||!/^[A-Z0-9]{3,4}$/.test(code))return null;return {iata_code:a.iata||a.iata_code||null,icao_code:a.icao||a.icao_code||null,municipality:typeof a.location==='string'?a.location:typeof a.municipality==='string'?a.municipality:'',name:typeof a.name==='string'?a.name:'',latitude:lat,longitude:lon};}
 function parseRouteSet(rows,a,cs){
  const row=Array.isArray(rows)?rows.find(x=>String(x?.callsign||'').trim().toUpperCase()===cs):null;
@@ -22,11 +24,36 @@ function parseRouteSet(rows,a,cs){
 async function routeSet(a,cs,source='ADSB.im'){
  const key=source+'|'+String(a.hex||'')+'|'+cs,now=Date.now(),hit=routeSetCache.get(key);
  if(hit&&now-hit.at<(hit.route?180000:30000)&&(!hit.route||plausible(a,hit.route)))return {route:hit.route,status:hit.status+' (cached)',source};
- const last=routeSetLimits.get(source)||0;if(now-last<30000)return {route:null,status:'cooldown',source};routeSetLimits.set(source,now);
+ const last=routeSetLimits.get(source)||0;if(now-last<5000)return {route:null,status:'provider pacing',source};routeSetLimits.set(source,now);
  let route=null,status='no matching plausible route';
  const url=source==='ADSB.im'?'https://adsb.im/api/0/routeset':'https://api.adsb.lol/api/0/routeset';
  try{const response=await fetch(url,{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json'},body:JSON.stringify({planes:[{callsign:cs,lat:a.lat,lng:a.lon}]}),signal:AbortSignal.timeout(3000),redirect:'error'});if(response.ok){route=parseRouteSet(await response.json(),a,cs);if(route)status='OK';}else status='HTTP '+response.status;}catch{status='network error or timeout';}
  routeSetCache.set(key,{at:now,route,status});if(routeSetCache.size>200)routeSetCache.delete(routeSetCache.keys().next().value);return {route,status,source};
+}
+// Direct public VRS standing-data JSON, independently of the routeset service.
+function parseStandingRoute(row,cs){
+ if(!row||String(row.callsign||'').trim().toUpperCase()!==cs||!Array.isArray(row._airports)||row._airports.length!==2)return null;
+ const codes=String(row.airport_codes||'').toUpperCase().split('-');
+ if(codes.length!==2||codes.some(c=>!/^[A-Z0-9]{4}$/.test(c)))return null;
+ const origin=normalizeAirport(row._airports[0]),destination=normalizeAirport(row._airports[1]);
+ if(!origin||!destination||origin.icao_code!==codes[0]||destination.icao_code!==codes[1])return null;
+ return {origin,destination};
+}
+async function standingRoute(a,cs){
+ const now=Date.now(),hit=standingCache.get(cs),source='VRS standing data';
+ const result=(route,status)=>({route:route&&plausible(a,route)?route:null,status:route&&!plausible(a,route)?'rejected by position/track':status,source});
+ if(hit&&now-hit.at<hit.ttl)return result(hit.route,hit.status+' (cached)');
+ if(now<standingBlockedUntil||now-standingLast<5000)return {route:null,status:'provider pacing',source};
+ standingLast=now;
+ let route=null,status='no route',ttl=30000;
+ try{
+  const url='https://vrs-standing-data.adsb.lol/routes/'+encodeURIComponent(cs.slice(0,2))+'/'+encodeURIComponent(cs)+'.json';
+  const res=await fetch(url,{headers:{Accept:'application/json'},signal:AbortSignal.timeout(3500),redirect:'error'});
+  if(res.ok){route=parseStandingRoute(await res.json(),cs);status=route?'OK':'missing or invalid route';ttl=route?3600000:300000;}
+  else{status='HTTP '+res.status;if(res.status===404)ttl=300000;if(res.status===429||res.status===403)standingBlockedUntil=now+300000;}
+ }catch{status='network error or timeout';}
+ standingCache.set(cs,{route,status,at:now,ttl});if(standingCache.size>400)standingCache.delete(standingCache.keys().next().value);
+ return result(route,status);
 }
 // Verified ICAO identity overrides; never infer operator from a conflicting route record.
 const aliases={CSW:{name:'Chair Airlines',operator:'Chair Airlines AG',iata:'CS',icao:'CSW'},ASL:{name:'Air Serbia',operator:null,iata:'JU',icao:'ASL'},BTI:{name:'airBaltic',operator:null,iata:'BT',icao:'BTI'}};
@@ -166,7 +193,10 @@ export default async function handler(req,res){
   }
   const fields=['hex','flight','lat','lon','alt_baro','gs','track','true_heading','mag_heading','seen_pos','seen','t','r'];
   const media=await photoPromise;
-  const identity=resolveIdentity(a,route,await airframePromise);const alternative=await routeSetPromise;let selectedRoute=checkedRoute(a,alternative.route,'ADSB.im')||checkedRoute(a,route,'ADSBDB');let routeBackup={status:'not needed'};if(!selectedRoute&&validCs){routeBackup=await routeSet(a,cs,'ADSB.lol routes');selectedRoute=checkedRoute(a,routeBackup.route,'ADSB.lol routes');}
-  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:selectedRoute,identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source,route:selectedRoute?.source||'rejected or unavailable',routePrimary:alternative.status,routeBackup:routeBackup.status,routeDatabase:route?(plausible(a,route)?'OK':'rejected by position/track'):'unavailable'}});
+  const identity=resolveIdentity(a,route,await airframePromise);const alternative=await routeSetPromise;let selectedRoute=checkedRoute(a,alternative.route,'ADSB.im')||checkedRoute(a,route,'ADSBDB');let routeBackup={status:'not needed'},standing={status:'not needed'};if(!selectedRoute&&validCs){
+ [routeBackup,standing]=await Promise.all([routeSet(a,cs,'ADSB.lol routes'),standingRoute(a,cs)]);
+ selectedRoute=checkedRoute(a,routeBackup.route,'ADSB.lol routes')||checkedRoute(a,standing.route,'VRS standing data');
+ }
+  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:selectedRoute,identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source,route:selectedRoute?.source||'rejected or unavailable',routePrimary:alternative.status,routeBackup:routeBackup.status,routeStanding:standing.status,routeDatabase:route?(plausible(a,route)?'OK':'rejected by position/track'):'unavailable'}});
  }catch{return reply(res,502,{error:'Datenanbieter derzeit nicht erreichbar.'});}
 }
