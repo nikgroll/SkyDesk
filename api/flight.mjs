@@ -10,15 +10,23 @@ function bearing(a,b){const r=Math.PI/180,dl=(b.lon-a.lon)*r;return (Math.atan2(
 function angleDiff(a,b){return Math.abs(((a-b+540)%360)-180);}
 function plausible(a,r){const o=airportPoint(r?.origin),d=airportPoint(r?.destination);if(!o||!d)return false;const leg=distance(o.lat,o.lon,d),left=distance(a.lat,a.lon,o),right=distance(a.lat,a.lon,d);if(!(leg>0&&left+right<=Math.max(leg*1.35,leg+150)))return false;if(!num(a.track)||a.track<0||a.track>=360)return false;return right<=80||angleDiff(a.track,bearing(a,d))<=65;}
 function checkedRoute(a,r,source){return r&&plausible(a,r)?{origin:r.origin,destination:r.destination,plausible:true,source}:null;}
-const routeSetCache=new Map();let lastRouteSet=0;
-function normalizeAirport(a){if(!a||!num(a.lat)||!num(a.lon))return null;const code=String(a.iata||a.icao||'').toUpperCase();if(!/^[A-Z0-9]{3,4}$/.test(code))return null;return {iata_code:a.iata||null,icao_code:a.icao||null,municipality:typeof a.location==='string'?a.location:'',name:typeof a.name==='string'?a.name:'',latitude:a.lat,longitude:a.lon};}
-async function routeSet(a,cs){
- const key=String(a.hex||'')+'|'+cs,now=Date.now(),hit=routeSetCache.get(key);
- if(hit&&now-hit.at<(hit.route?180000:120000)&&(!hit.route||plausible(a,hit.route)))return hit.route;
- if(now-lastRouteSet<30000)return null;lastRouteSet=now;
- let route=null;
- try{const response=await fetch('https://adsb.im/api/0/routeset',{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json'},body:JSON.stringify({planes:[{callsign:cs,lat:a.lat,lng:a.lon}]}),signal:AbortSignal.timeout(3500),redirect:'error'});if(response.ok){const rows=await response.json();const row=Array.isArray(rows)?rows.find(x=>String(x?.callsign||'').trim().toUpperCase()===cs):null;const airports=row?._airports;if((row?.plausible===true||row?.plausible===1)&&Array.isArray(airports)&&airports.length===2){const candidate={origin:normalizeAirport(airports[0]),destination:normalizeAirport(airports[1])};if(plausible(a,candidate))route=candidate;}}}catch{}
- routeSetCache.set(key,{at:now,route});if(routeSetCache.size>100)routeSetCache.delete(routeSetCache.keys().next().value);return route;
+const routeSetCache=new Map(),routeSetLimits=new Map();
+function normalizeAirport(a){if(!a)return null;const lat=a.lat??a.latitude,lon=a.lon??a.lng??a.longitude;const code=String(a.iata||a.iata_code||a.icao||a.icao_code||'').toUpperCase();if(!num(lat)||!num(lon)||Math.abs(lat)>90||Math.abs(lon)>180||!/^[A-Z0-9]{3,4}$/.test(code))return null;return {iata_code:a.iata||a.iata_code||null,icao_code:a.icao||a.icao_code||null,municipality:typeof a.location==='string'?a.location:typeof a.municipality==='string'?a.municipality:'',name:typeof a.name==='string'?a.name:'',latitude:lat,longitude:lon};}
+function parseRouteSet(rows,a,cs){
+ const row=Array.isArray(rows)?rows.find(x=>String(x?.callsign||'').trim().toUpperCase()===cs):null;
+ if(!row||!Array.isArray(row._airports)||row._airports.length!==2)return null;
+ if(row.plausible===false||row.plausible===0||row.plausible==='false')return null;
+ const candidate={origin:normalizeAirport(row._airports[0]),destination:normalizeAirport(row._airports[1])};
+ return plausible(a,candidate)?candidate:null;
+}
+async function routeSet(a,cs,source='ADSB.im'){
+ const key=source+'|'+String(a.hex||'')+'|'+cs,now=Date.now(),hit=routeSetCache.get(key);
+ if(hit&&now-hit.at<(hit.route?180000:30000)&&(!hit.route||plausible(a,hit.route)))return {route:hit.route,status:hit.status+' (cached)',source};
+ const last=routeSetLimits.get(source)||0;if(now-last<30000)return {route:null,status:'cooldown',source};routeSetLimits.set(source,now);
+ let route=null,status='no matching plausible route';
+ const url=source==='ADSB.im'?'https://adsb.im/api/0/routeset':'https://api.adsb.lol/api/0/routeset';
+ try{const response=await fetch(url,{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json'},body:JSON.stringify({planes:[{callsign:cs,lat:a.lat,lng:a.lon}]}),signal:AbortSignal.timeout(3000),redirect:'error'});if(response.ok){route=parseRouteSet(await response.json(),a,cs);if(route)status='OK';}else status='HTTP '+response.status;}catch{status='network error or timeout';}
+ routeSetCache.set(key,{at:now,route,status});if(routeSetCache.size>200)routeSetCache.delete(routeSetCache.keys().next().value);return {route,status,source};
 }
 // Verified ICAO identity overrides; never infer operator from a conflicting route record.
 const aliases={CSW:{name:'Chair Airlines',operator:'Chair Airlines AG',iata:'CS',icao:'CSW'},ASL:{name:'Air Serbia',operator:null,iata:'JU',icao:'ASL'},BTI:{name:'airBaltic',operator:null,iata:'BT',icao:'BTI'}};
@@ -59,14 +67,14 @@ function resolveIdentity(a,r,airframe){
  return identity;
 }
 function safePhotoUrl(raw,kind){try{const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password||u.port)return false;return kind==='image'?(u.hostname==='plnspttrs.net'||u.hostname.endsWith('.plnspttrs.net')):((u.hostname==='www.planespotters.net'||u.hostname==='planespotters.net')&&u.pathname.startsWith('/photo/'));}catch{return false;}}
-function selectPhoto(data){if(!Array.isArray(data?.photos))return null;for(const p of data.photos){const src=p?.thumbnail_large?.src||p?.thumbnail?.src;if(safePhotoUrl(src,'image')&&safePhotoUrl(p?.link,'page')&&typeof p.photographer==='string'&&p.photographer.trim())return {src,link:p.link,photographer:p.photographer.trim().slice(0,160)};}return null;}
+function selectPhoto(data){if(!Array.isArray(data?.photos))return null;for(const p of data.photos){const urls=[p?.thumbnail_large?.src,p?.thumbnail?.src].filter(u=>safePhotoUrl(u,'image'));const src=urls[0];if(src&&safePhotoUrl(p?.link,'page')&&typeof p.photographer==='string'&&p.photographer.trim())return {src,alternateSrc:urls.find(u=>u!==src)||null,link:p.link,photographer:p.photographer.trim().slice(0,160)};}return null;}
 const photoCache=new Map();
 async function aircraftPhoto(a){
  const reg=String(a.r||'').trim().toUpperCase(),hex=String(a.hex||'').trim().toUpperCase();
  const keys=[];if(/^[A-Z0-9][A-Z0-9-]{1,14}$/.test(reg))keys.push('reg/'+encodeURIComponent(reg));if(/^[A-F0-9]{6}$/.test(hex))keys.push('hex/'+hex);
  if(!keys.length)return {photo:null,status:'no registration or hex'};
  const cacheKey=keys.join('|'),hit=photoCache.get(cacheKey);
- if(hit&&Date.now()-hit.at<(hit.photo?3600000:120000))return {photo:hit.photo,status:hit.status+' (cached)'};
+ if(hit&&Date.now()-hit.at<(hit.photo?3600000:30000))return {photo:hit.photo,status:hit.status+' (cached)'};
  let status='no matching photo';const deadline=Date.now()+5000;
  for(const path of keys){const remaining=deadline-Date.now();if(remaining<200){status='photo lookup timeout';break;}
   try{const res=await fetch('https://api.planespotters.net/pub/photos/'+path,{headers:{Accept:'application/json','User-Agent':'SkyDesk/0.12 (private flight display; https://github.com/nikgroll/SkyDesk)'},signal:AbortSignal.timeout(Math.min(2500,remaining)),redirect:'error'});
@@ -150,15 +158,15 @@ export default async function handler(req,res){
   const diagnostics={...chosen.diagnostics,primary:primary.error||'OK',fallback:fallbackState};
   if(!a)return remember({ac:[],route:null,diagnostics});
   const photoPromise=aircraftPhoto(a);const airframePromise=aircraftIdentity(a);
-  const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;const validCs=/^[A-Z0-9]{1,12}$/.test(cs);const routeSetPromise=validCs?routeSet(a,cs):Promise.resolve(null);
+  const cs=String(a.flight||'').trim().toUpperCase().replace(/\s/g,'');let route=null;const validCs=/^[A-Z0-9]{1,12}$/.test(cs);const routeSetPromise=validCs?routeSet(a,cs):Promise.resolve({route:null,status:'no callsign',source:'ADSB.im'});
   if(validCs){
    const cached=routeCache.get(cs);
-   if(cached&&now-cached.at<(cached.route?900000:300000))route=cached.route;
+   if(cached&&now-cached.at<(cached.route?180000:30000))route=cached.route;
    else{try{const rr=await get('https://api.adsbdb.com/v0/callsign/'+encodeURIComponent(cs));if(rr.ok){route=(await rr.json()).response?.flightroute||null;}if(rr.ok||rr.status===404){routeCache.set(cs,{route,at:now});if(routeCache.size>100)routeCache.delete(routeCache.keys().next().value);}}catch{/* Position remains usable without route. */}}
   }
   const fields=['hex','flight','lat','lon','alt_baro','gs','track','true_heading','mag_heading','seen_pos','seen','t','r'];
   const media=await photoPromise;
-  const identity=resolveIdentity(a,route,await airframePromise);const alternative=await routeSetPromise;const selectedRoute=checkedRoute(a,alternative,'ADSB.im')||checkedRoute(a,route,'ADSBDB');
-  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:selectedRoute,identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source,route:selectedRoute?.source||'rejected or unavailable'}});
+  const identity=resolveIdentity(a,route,await airframePromise);const alternative=await routeSetPromise;let selectedRoute=checkedRoute(a,alternative.route,'ADSB.im')||checkedRoute(a,route,'ADSBDB');let routeBackup={status:'not needed'};if(!selectedRoute&&validCs){routeBackup=await routeSet(a,cs,'ADSB.lol routes');selectedRoute=checkedRoute(a,routeBackup.route,'ADSB.lol routes');}
+  return remember({ac:[Object.fromEntries(fields.filter(k=>a[k]!==undefined).map(k=>[k,a[k]]))],route:selectedRoute,identity,photo:media.photo,diagnostics:{...diagnostics,photo:media.status,identity:identity.source,route:selectedRoute?.source||'rejected or unavailable',routePrimary:alternative.status,routeBackup:routeBackup.status,routeDatabase:route?(plausible(a,route)?'OK':'rejected by position/track'):'unavailable'}});
  }catch{return reply(res,502,{error:'Datenanbieter derzeit nicht erreichbar.'});}
 }
